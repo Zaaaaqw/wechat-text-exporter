@@ -16,6 +16,8 @@ class SecretBytes:
         self._cleared = False
 
     def reveal(self) -> bytes:
+        """Return an immutable copy whose remaining lifetime is caller-controlled."""
+
         if self._cleared:
             raise RuntimeError("secret has been cleared")
         if not self._active:
@@ -52,7 +54,8 @@ class PrivacyFilter(logging.Filter):
         record.msg = self.KEY_PATTERN.sub("<redacted-key>", str(record.msg))
         record.args = ()
         if record.exc_info:
-            exception_type = record.exc_info[0].__name__
+            exc_type = record.exc_info[0]
+            exception_type = exc_type.__name__ if exc_type is not None else "unknown"
             record.msg = (
                 f"{record.msg} [exception={exception_type} <redacted-exception>]"
             )

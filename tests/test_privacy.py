@@ -89,3 +89,16 @@ def test_privacy_filter_redacts_exception_details_but_keeps_error_type(tmp_path)
     assert message_body not in emitted
     assert "ValueError" in emitted
     assert "<redacted-exception>" in emitted
+
+
+def test_privacy_filter_handles_exc_info_without_an_active_exception(tmp_path):
+    logger = configure_logging(tmp_path)
+
+    logger.error("database decode failed", exc_info=True)
+    logger.handlers[0].flush()
+
+    emitted = (tmp_path / "application.log").read_text(encoding="utf-8")
+    assert "database decode failed" in emitted
+    assert "exception=unknown" in emitted
+    assert "<redacted-exception>" in emitted
+    assert "NoneType: None" not in emitted
