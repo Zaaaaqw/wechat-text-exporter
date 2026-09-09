@@ -51,6 +51,14 @@ class PrivacyFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         record.msg = self.KEY_PATTERN.sub("<redacted-key>", str(record.msg))
         record.args = ()
+        if record.exc_info:
+            exception_type = record.exc_info[0].__name__
+            record.msg = (
+                f"{record.msg} [exception={exception_type} <redacted-exception>]"
+            )
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
         return True
 
 

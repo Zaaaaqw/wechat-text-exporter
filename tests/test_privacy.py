@@ -67,3 +67,25 @@ def test_secret_repr_cannot_leak_through_standard_logging(caplog):
     assert secret_bytes.hex() not in caplog.text
     assert secret_bytes.decode("ascii") not in caplog.text
     assert "SecretBytes(<redacted>)" in caplog.text
+
+
+def test_privacy_filter_redacts_exception_details_but_keeps_error_type(tmp_path):
+    fake_key = "b2" * 32
+    contact_name = "敏感联系人 Bob"
+    message_body = "异常中夹带的聊天正文"
+    logger = configure_logging(tmp_path)
+
+    try:
+        raise ValueError(
+            f"key={fake_key}; contact={contact_name}; body={message_body}"
+        )
+    except ValueError:
+        logger.exception("database decode failed")
+    logger.handlers[0].flush()
+
+    emitted = (tmp_path / "application.log").read_text(encoding="utf-8")
+    assert fake_key not in emitted
+    assert contact_name not in emitted
+    assert message_body not in emitted
+    assert "ValueError" in emitted
+    assert "<redacted-exception>" in emitted
