@@ -1,0 +1,26 @@
+# Local research material and generated deliverables
+work/
+outputs/
+
+# Python build/test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.spec
+
+# Local snapshots and exported chat data
+snapshots/
+exports/
+logs/
+*.db
+*.db-wal
+*.db-shm
+
+# Local environments and IDE metadata
+.venv/
+.idea/
+.vscode/
