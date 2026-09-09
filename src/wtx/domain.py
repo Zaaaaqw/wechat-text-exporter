@@ -20,5 +20,5 @@ class MessageRecord:
     message_id: str
 
     def __post_init__(self):
-        if self.sent_at.tzinfo is None:
+        if self.sent_at.tzinfo is None or self.sent_at.utcoffset() is None:
             raise ValueError("sent_at must be timezone-aware")
