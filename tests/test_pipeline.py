@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from wtx.domain import ConversationType, MessageRecord
+from wtx.pipeline import (
+    CHECKPOINT_VERSION,
+    INDEX_SCHEMA_VERSION,
+    CheckpointError,
+    InputIdentity,
+    InvalidPhaseTransition,
+    MessagePipeline,
+    PipelineCancelled,
+    PipelinePhase,
+)
+
+
+TZ8 = timezone(timedelta(hours=8))
+
+
+def record(
+    message_id: str,
+    *,
+    second: int = 0,
+    conversation_id: str = "chat-a",
+    content: str = "hello",
+) -> MessageRecord:
+    return MessageRecord(
+        conversation_id=conversation_id,
+        conversation_name="Conversation",
+        conversation_type=ConversationType.DIRECT,
+        sender_id="sender",
+        sender_name="Sender",
+        sent_at=datetime(2026, 1, 2, 3, 4, second, tzinfo=TZ8),
+        content=content,
+        message_id=message_id,
+    )
+
+
+def identity(token: str = "a") -> InputIdentity:
+    return InputIdentity(
+        application_version="4.1.13.63",
+        adapter_version="wechat-4.1.13.63-v1",
+        snapshot_hashes=(("message_0.db", token * 64),),
+    )
+
+
+def prepared_pipeline(root: Path, token: str = "a") -> MessagePipeline:
+    pipeline = MessagePipeline(root, identity(token))
+    pipeline.initialize()
+    pipeline.advance(PipelinePhase.ACCESS_READY)
+    pipeline.advance(PipelinePhase.SNAPSHOT_READY)
+    pipeline.advance(PipelinePhase.DECODED)
+    return pipeline
+
+
+def test_stable_order_and_global_exact_message_id_dedup(tmp_path: Path) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    index = pipeline.normalize(
+        iter(
+            [
+                record("z", second=2),
+                record("same", second=1, conversation_id="chat-z", content="first"),
+                record("same", second=9, conversation_id="chat-a", content="duplicate"),
+                record("b", second=1, conversation_id="chat-z"),
+                record("a", second=1, conversation_id="chat-b"),
+                record("a2", second=1, conversation_id="chat-a"),
+            ]
+        )
+    )
+
+    rows = list(index.iter_messages(batch_size=2))
+    assert [(r.sent_at.second, r.message_id, r.conversation_id) for r in rows] == [
+        (1, "a", "chat-b"),
+        (1, "a2", "chat-a"),
+        (1, "b", "chat-z"),
+        (1, "same", "chat-z"),
+        (2, "z", "chat-a"),
+    ]
+    assert rows[3].content == "first"
+    index.close()
+
+
+def test_empty_ids_use_stable_canonical_fingerprint(tmp_path: Path) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    same = record("", content="same")
+    different = record("", content="different")
+    index = pipeline.normalize(iter([same, same, different]))
+
+    rows = list(index.iter_messages())
+    first_order = [r.content for r in rows]
+    assert set(first_order) == {"different", "same"}
+    keys = index.connection.execute(
+        "SELECT message_key FROM messages ORDER BY message_key"
+    ).fetchall()
+    assert all(key[0].startswith("fp:") and len(key[0]) == 67 for key in keys)
+    expected = [key[0] for key in keys]
+    index.close()
+
+    # Rebuilding in another directory must not depend on Python's randomized hash().
+    other = prepared_pipeline(tmp_path / "other")
+    other_index = other.normalize(iter([same, different]))
+    actual = [
+        row[0]
+        for row in other_index.connection.execute(
+            "SELECT message_key FROM messages ORDER BY message_key"
+        )
+    ]
+    assert actual == expected
+    assert [r.content for r in other_index.iter_messages()] == first_order
+    other_index.close()
+
+
+def test_sqlite_has_unique_key_sort_index_and_5000_record_transactions(
+    tmp_path: Path,
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    records = (record(str(i), second=i % 60) for i in range(10_001))
+    index = pipeline.normalize(records)
+    assert index.count == 10_001
+    schema = index.connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'"
+    ).fetchone()[0]
+    assert "message_key TEXT PRIMARY KEY" in schema
+    indexes = {
+        row[1]: tuple(
+            item[2]
+            for item in index.connection.execute(f"PRAGMA index_info('{row[1]}')")
+        )
+        for row in index.connection.execute("PRAGMA index_list('messages')")
+    }
+    assert ("sent_at", "message_id", "conversation_id") in indexes.values()
+    assert index.committed_batches == 3
+    index.close()
+
+
+def test_phases_are_monotonic_and_checkpoint_is_atomic_identity_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = MessagePipeline(tmp_path, identity())
+    pipeline.initialize()
+    pipeline.advance(PipelinePhase.ACCESS_READY)
+    with pytest.raises(InvalidPhaseTransition):
+        pipeline.advance(PipelinePhase.DISCOVERED)
+    with pytest.raises(InvalidPhaseTransition):
+        pipeline.advance(PipelinePhase.DECODED)
+
+    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))
+    assert checkpoint["checkpoint_version"] == CHECKPOINT_VERSION
+    assert checkpoint["phase"] == "ACCESS_READY"
+    assert checkpoint["input_identity"]["application_version"] == "4.1.13.63"
+    assert checkpoint["input_identity_digest"] == identity().digest()
+    assert not list(tmp_path.glob(".checkpoint.json.*.tmp"))
+
+    with pytest.raises(CheckpointError, match="input identity"):
+        MessagePipeline(tmp_path, identity("b"))
+
+
+def test_resume_from_parsed_validates_and_skips_parser(tmp_path: Path) -> None:
+    first = prepared_pipeline(tmp_path)
+    built = first.normalize(iter([record("1"), record("2")]))
+    built.close()
+
+    resumed = MessagePipeline(tmp_path, identity())
+    called = False
+
+    def parser():
+        nonlocal called
+        called = True
+        yield record("unexpected")
+
+    index = resumed.normalize(parser())
+    assert called is False
+    assert [row.message_id for row in index.iter_messages()] == ["1", "2"]
+    index.close()
+
+
+@pytest.mark.parametrize("corruption", ["bytes", "schema", "metadata"])
+def test_resume_rejects_corrupt_or_wrong_identity_index(
+    tmp_path: Path, corruption: str
+) -> None:
+    first = prepared_pipeline(tmp_path)
+    index = first.normalize(iter([record("1")]))
+    index_path = index.path
+    index.close()
+
+    if corruption == "bytes":
+        index_path.write_bytes(b"not sqlite")
+    else:
+        connection = sqlite3.connect(index_path)
+        if corruption == "schema":
+            connection.execute("DROP INDEX messages_sort")
+        else:
+            connection.execute(
+                "UPDATE metadata SET value='wrong' WHERE key='input_identity_digest'"
+            )
+        connection.commit()
+        connection.close()
+        # Keep checkpoint hash aligned, proving DB validation is independent.
+        data = json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))
+        data["index_sha256"] = hashlib.sha256(index_path.read_bytes()).hexdigest()
+        (tmp_path / "checkpoint.json").write_text(json.dumps(data), "utf-8")
+
+    with pytest.raises(CheckpointError):
+        MessagePipeline(tmp_path, identity())
+
+
+def test_cancel_rolls_back_current_batch_keeps_restartable_state_and_cleans_owned_outputs(
+    tmp_path: Path,
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    owned = tmp_path / "messages.json.partial"
+    owned.write_text("partial", "utf-8")
+    unrelated = tmp_path / "keep.partial"
+    unrelated.write_text("keep", "utf-8")
+    outside = tmp_path.parent / "outside.partial"
+    outside.write_text("outside", "utf-8")
+    seen = 0
+
+    def cancelled() -> bool:
+        nonlocal seen
+        seen += 1
+        return seen > 5_002
+
+    with pytest.raises(PipelineCancelled):
+        pipeline.normalize(
+            (record(str(i)) for i in range(6_000)),
+            cancel_requested=cancelled,
+            owned_partial_outputs=[owned],
+        )
+
+    assert not owned.exists()
+    assert unrelated.read_text("utf-8") == "keep"
+    assert outside.read_text("utf-8") == "outside"
+    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))
+    assert checkpoint["phase"] == "DECODED"
+    assert checkpoint["index_record_count"] == 5_000
+    connection = sqlite3.connect(tmp_path / "normalized.sqlite3")
+    assert connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5_000
+    assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    connection.close()
+
+
+def test_rejects_paths_outside_working_root_and_closes_connections(tmp_path: Path) -> None:
+    pipeline = prepared_pipeline(tmp_path / "root")
+    outside = tmp_path / "outside.partial"
+    outside.write_text("do not delete", "utf-8")
+    with pytest.raises(ValueError, match="working root"):
+        pipeline.normalize(
+            iter([record("1")]),
+            cancel_requested=lambda: True,
+            owned_partial_outputs=[outside],
+        )
+    assert outside.exists()
+
+
+def test_initial_cancel_checks_before_consuming_and_accepts_relative_owned_path(
+    tmp_path: Path,
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    (tmp_path / "owned.partial").write_text("partial", "utf-8")
+    consumed = False
+
+    def records():
+        nonlocal consumed
+        consumed = True
+        yield record("1")
+
+    with pytest.raises(PipelineCancelled):
+        pipeline.normalize(
+            records(),
+            cancel_requested=lambda: True,
+            owned_partial_outputs=["owned.partial"],
+        )
+    assert consumed is False
+    assert not (tmp_path / "owned.partial").exists()
+
+
+def test_checkpoint_records_schema_and_content_hash(tmp_path: Path) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    index = pipeline.normalize(iter([record("1")]))
+    index.close()
+    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))
+    assert checkpoint["index_schema_version"] == INDEX_SCHEMA_VERSION
+    assert checkpoint["index_sha256"] == hashlib.sha256(
+        (tmp_path / "normalized.sqlite3").read_bytes()
+    ).hexdigest()
+    assert checkpoint["index_record_count"] == 1
