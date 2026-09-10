@@ -495,6 +495,87 @@ def test_verifier_deadline_stops_before_next_candidate(tmp_path):
     ]
 
 
+def test_unmatched_candidate_is_zeroized_before_next_database_verifier(
+    tmp_path, monkeypatch
+):
+    discovery = _discovery(tmp_path)
+    first = discovery.db_storage / "message" / "a.db"
+    second = discovery.db_storage / "message" / "b.db"
+    first.write_bytes(_page(b"a" * 32, b"first"))
+    second.write_bytes(_page(b"b" * 32, b"second"))
+    payload = _record(first, b"x" * 32) + _record(second, b"b" * 32)
+    captured = []
+    real_feed = access._CipherRecordScanner.feed
+
+    def capturing_feed(scanner, chunk):
+        batch = real_feed(scanner, chunk)
+        captured.extend(candidate for _path, candidate in batch)
+        return batch
+
+    verifier_calls = []
+
+    def verifier(page, candidate):
+        if verifier_calls:
+            assert captured[0] == bytearray(32)
+        verifier_calls.append(candidate)
+        return _verify(page, candidate)
+
+    monkeypatch.setattr(access._CipherRecordScanner, "feed", capturing_feed)
+    material = Wechat411363AccessProvider(
+        SyntheticReadableRegionSource((payload,)),
+        verifier,
+    ).collect(discovery, Event())
+
+    assert verifier_calls == [b"x" * 32, b"b" * 32]
+    assert all(candidate == bytearray(32) for candidate in captured)
+    assert tuple(material.by_relative_path) == ("db_storage/message/b.db",)
+    with material.by_relative_path["db_storage/message/b.db"] as secret:
+        assert secret.reveal() == b"b" * 32
+
+
+def test_ambiguous_verified_candidates_are_zeroized_before_next_database(
+    tmp_path, monkeypatch
+):
+    discovery = _discovery(tmp_path)
+    first = discovery.db_storage / "message" / "a.db"
+    second = discovery.db_storage / "message" / "b.db"
+    first.write_bytes(_page(b"a" * 32, b"first"))
+    second.write_bytes(_page(b"b" * 32, b"second"))
+    payload = b"".join(
+        (
+            _record(first, b"a" * 32),
+            _record(first, b"c" * 32),
+            _record(second, b"b" * 32),
+        )
+    )
+    captured = []
+    real_feed = access._CipherRecordScanner.feed
+
+    def capturing_feed(scanner, chunk):
+        batch = real_feed(scanner, chunk)
+        captured.extend(candidate for _path, candidate in batch)
+        return batch
+
+    verifier_calls = []
+
+    def verifier(_page, candidate):
+        if len(verifier_calls) == 2:
+            assert captured[:2] == [bytearray(32), bytearray(32)]
+        verifier_calls.append(candidate)
+        return True
+
+    monkeypatch.setattr(access._CipherRecordScanner, "feed", capturing_feed)
+    material = Wechat411363AccessProvider(
+        SyntheticReadableRegionSource((payload,)),
+        verifier,
+    ).collect(discovery, Event())
+
+    assert verifier_calls == [b"a" * 32, b"c" * 32, b"b" * 32]
+    assert all(candidate == bytearray(32) for candidate in captured)
+    assert tuple(material.by_relative_path) == ("db_storage/message/b.db",)
+    material.clear()
+
+
 def test_process_disappearance_during_region_enumeration_is_recoverable(tmp_path):
     source = SyntheticReadableRegionSource(())
 

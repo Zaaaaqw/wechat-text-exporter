@@ -244,48 +244,65 @@ class Wechat411363AccessProvider:
         diagnostics: list,
     ) -> Optional[AccessMaterial]:
         for group in candidates.groups():
-            interruption = self._runtime_interruption(process, cancel, started)
-            if interruption is not None:
-                return interruption
+            pending = list(group.candidates)
+            group.candidates.clear()
             try:
-                with group.database_path.open("rb") as stream:
-                    page = stream.read(DATABASE_HEADER_BYTES)
-            except OSError:
-                diagnostics.append(
-                    AccessDiagnostic("DATABASE_NOT_FOUND", group.relative_path)
-                )
-                continue
-            interruption = self._runtime_interruption(process, cancel, started)
-            if interruption is not None:
-                return interruption
-            verified_candidates = []
-            for candidate in group.candidates:
                 interruption = self._runtime_interruption(process, cancel, started)
                 if interruption is not None:
                     return interruption
-                candidate_copy = bytes(candidate)
+                if not pending:
+                    continue
                 try:
-                    verified = self._verify_page(page, candidate_copy)
-                except Exception:
-                    verified = False
-                finally:
-                    del candidate_copy
+                    with group.database_path.open("rb") as stream:
+                        page = stream.read(DATABASE_HEADER_BYTES)
+                except OSError:
+                    diagnostics.append(
+                        AccessDiagnostic("DATABASE_NOT_FOUND", group.relative_path)
+                    )
+                    continue
                 interruption = self._runtime_interruption(process, cancel, started)
                 if interruption is not None:
                     return interruption
-                if verified:
-                    verified_candidates.append(candidate)
-                else:
-                    diagnostics.append(
-                        AccessDiagnostic(
-                            "CANDIDATE_UNMATCHED",
-                            group.relative_path,
-                        )
+                verified_candidates = []
+                for index, candidate in enumerate(pending):
+                    interruption = self._runtime_interruption(
+                        process, cancel, started
                     )
-            if len(verified_candidates) == 1:
-                candidate = verified_candidates[0]
-                accepted[group.relative_path] = SecretBytes(bytes(candidate))
-                fingerprints[group.relative_path] = hashlib.sha256(candidate).digest()
+                    if interruption is not None:
+                        return interruption
+                    candidate_copy = bytes(candidate)
+                    try:
+                        verified = self._verify_page(page, candidate_copy)
+                    except Exception:
+                        verified = False
+                    finally:
+                        del candidate_copy
+                    interruption = self._runtime_interruption(
+                        process, cancel, started
+                    )
+                    if interruption is not None:
+                        return interruption
+                    if verified:
+                        verified_candidates.append(candidate)
+                    else:
+                        _zeroize(candidate)
+                        pending[index] = None
+                        diagnostics.append(
+                            AccessDiagnostic(
+                                "CANDIDATE_UNMATCHED",
+                                group.relative_path,
+                            )
+                        )
+                if len(verified_candidates) == 1:
+                    candidate = verified_candidates[0]
+                    accepted[group.relative_path] = SecretBytes(bytes(candidate))
+                    fingerprints[group.relative_path] = hashlib.sha256(
+                        candidate
+                    ).digest()
+            finally:
+                for candidate in pending:
+                    if candidate is not None:
+                        _zeroize(candidate)
         return self._runtime_interruption(process, cancel, started)
 
 
