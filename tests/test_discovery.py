@@ -386,32 +386,113 @@ def test_config_candidate_order_is_independent_of_scandir_order(
     assert forward == reverse == (first_account, second_account)
 
 
-def test_account_container_child_scan_stops_at_entry_cap(monkeypatch, tmp_path):
-    yielded = []
+def test_over_limit_config_directory_is_rejected_in_both_scandir_orders(
+    monkeypatch, tmp_path
+):
+    account = make_account(tmp_path / "data")
+    config_root = tmp_path / "config"
+    config_root.mkdir()
+    hint_file = config_root / "a-hint.ini"
+    hint_file.write_text("save_path={}".format(account), encoding="utf-8")
 
     class Entry:
-        def __init__(self, index):
-            self.name = "account-{:05d}".format(index)
-            self.path = str(tmp_path / self.name)
+        def __init__(self, path):
+            self.name = path.name
+            self.path = str(path)
+
+        def is_symlink(self):
+            return False
+
+        def is_file(self, follow_symlinks=False):
+            return True
+
+        def is_dir(self, follow_symlinks=False):
+            return False
+
+    def scan_in_order(reverse, yielded):
+        def entries():
+            if not reverse:
+                yielded.append("hint")
+                yield Entry(hint_file)
+            for index in range(CONFIG_SCAN_MAX_ENTRIES):
+                yielded.append(index)
+                yield Entry(config_root / "padding-{:05d}.ini".format(index))
+            if reverse:
+                yielded.append("hint")
+                yield Entry(hint_file)
+
+        return lambda _path: OrderedScandir(entries())
+
+    forward_yielded = []
+    monkeypatch.setattr(
+        discovery_sources.os,
+        "scandir",
+        scan_in_order(False, forward_yielded),
+    )
+    forward_source = CurrentUserConfigSource(roots=(config_root,))
+    forward = forward_source.candidate_roots()
+    reverse_yielded = []
+    monkeypatch.setattr(
+        discovery_sources.os,
+        "scandir",
+        scan_in_order(True, reverse_yielded),
+    )
+    reverse_source = CurrentUserConfigSource(roots=(config_root,))
+    reverse = reverse_source.candidate_roots()
+
+    assert forward == reverse == ()
+    assert forward_source.truncated is True
+    assert reverse_source.truncated is True
+    assert len(forward_yielded) == CONFIG_SCAN_MAX_ENTRIES + 1
+    assert len(reverse_yielded) == CONFIG_SCAN_MAX_ENTRIES + 1
+
+
+def test_over_limit_account_container_is_rejected_in_both_scandir_orders(
+    monkeypatch, tmp_path
+):
+    container = tmp_path / "xwechat_files"
+    current = make_account(container)
+
+    class Entry:
+        def __init__(self, path):
+            self.name = path.name
+            self.path = str(path)
 
         def is_dir(self, follow_symlinks=False):
             return True
 
-    class ManyEntries(OrderedScandir):
-        def __init__(self):
-            pass
-
-        def __iter__(self):
-            for index in range(CONFIG_SCAN_MAX_ENTRIES + 50):
+    def scan_in_order(reverse, yielded):
+        def entries():
+            if not reverse:
+                yielded.append("current")
+                yield Entry(current)
+            for index in range(CONFIG_SCAN_MAX_ENTRIES):
                 yielded.append(index)
-                yield Entry(index)
+                yield Entry(container / "stale-{:05d}".format(index))
+            if reverse:
+                yielded.append("current")
+                yield Entry(current)
 
-    monkeypatch.setattr(discovery_sources.os, "scandir", lambda _path: ManyEntries())
+        return lambda _path: OrderedScandir(entries())
 
-    accounts = tuple(discovery_sources._account_roots_from_candidate(tmp_path))
+    forward_yielded = []
+    monkeypatch.setattr(
+        discovery_sources.os,
+        "scandir",
+        scan_in_order(False, forward_yielded),
+    )
+    forward = tuple(discovery_sources._account_roots_from_candidate(container))
+    reverse_yielded = []
+    monkeypatch.setattr(
+        discovery_sources.os,
+        "scandir",
+        scan_in_order(True, reverse_yielded),
+    )
+    reverse = tuple(discovery_sources._account_roots_from_candidate(container))
 
-    assert len(yielded) == CONFIG_SCAN_MAX_ENTRIES
-    assert len(accounts) == CONFIG_SCAN_MAX_ENTRIES + 1
+    assert forward == reverse == (container,)
+    assert len(forward_yielded) == CONFIG_SCAN_MAX_ENTRIES + 1
+    assert len(reverse_yielded) == CONFIG_SCAN_MAX_ENTRIES + 1
 
 
 def test_config_entry_cap_is_shared_with_nested_directory_scan(monkeypatch, tmp_path):

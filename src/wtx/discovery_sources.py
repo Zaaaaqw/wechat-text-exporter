@@ -34,26 +34,31 @@ def validate_account_root(path: Path) -> bool:
         return False
 
 
-def _bounded_sorted_entries(directory: Path, limit: int) -> Tuple[os.DirEntry, ...]:
+def _bounded_sorted_entries(
+    directory: Path, limit: int
+) -> Tuple[Tuple[os.DirEntry, ...], bool]:
     entries = []
     if limit <= 0:
-        return ()
+        return (), False
     try:
         with os.scandir(directory) as scanned:
             for entry in scanned:
-                entries.append(entry)
                 if len(entries) >= limit:
-                    break
+                    return (), True
+                entries.append(entry)
     except OSError:
-        pass
-    return tuple(
-        sorted(
-            entries,
-            key=lambda entry: (
-                entry.name.casefold(),
-                os.path.normcase(os.path.abspath(entry.path)).casefold(),
-            ),
-        )
+        return (), False
+    return (
+        tuple(
+            sorted(
+                entries,
+                key=lambda entry: (
+                    entry.name.casefold(),
+                    os.path.normcase(os.path.abspath(entry.path)).casefold(),
+                ),
+            )
+        ),
+        False,
     )
 
 
@@ -78,7 +83,9 @@ def _account_roots_from_candidate(candidate: Path) -> Iterator[Path]:
 
     remaining = CONFIG_SCAN_MAX_ENTRIES
     for container in containers:
-        entries = _bounded_sorted_entries(container, remaining)
+        entries, truncated = _bounded_sorted_entries(container, remaining)
+        if truncated:
+            return
         remaining -= len(entries)
         for entry in entries:
             try:
@@ -137,11 +144,13 @@ class CurrentUserConfigSource:
         self.max_entries = min(max(0, max_entries), CONFIG_SCAN_MAX_ENTRIES)
         self.bytes_read = 0
         self.entries_seen = 0
+        self.truncated = False
 
     def candidate_roots(self) -> Tuple[Path, ...]:
         candidates = []
         self.bytes_read = 0
         self.entries_seen = 0
+        self.truncated = False
         if self.max_bytes == 0 or self.max_entries == 0:
             return ()
         for root in self._roots:
@@ -170,7 +179,11 @@ class CurrentUserConfigSource:
         if self.entries_seen >= self.max_entries:
             return
         remaining = self.max_entries - self.entries_seen
-        entries = _bounded_sorted_entries(directory, remaining)
+        entries, truncated = _bounded_sorted_entries(directory, remaining)
+        if truncated:
+            self.entries_seen += remaining
+            self.truncated = True
+            return
         self.entries_seen += len(entries)
         for entry in entries:
             try:
