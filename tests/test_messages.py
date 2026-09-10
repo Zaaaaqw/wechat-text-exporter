@@ -145,6 +145,7 @@ def test_parses_all_message_tables_and_skips_invalid_rows_and_corrupt_shard(
         "m1",
         "m2",
         "m3",
+        "m1",
         "m4",
         "m5",
         "m6",
@@ -158,9 +159,10 @@ def test_parses_all_message_tables_and_skips_invalid_rows_and_corrupt_shard(
     assert records[1].conversation_name == "项目群"
     assert records[1].conversation_type is ConversationType.GROUP
     assert records[2].content == "XML 正文"
-    assert records[3].content == "压缩正文"
-    assert records[4].content == "😀🎉"
-    assert records[5].sender_name == "unknown"
+    assert records[3].content == "duplicate"
+    assert records[4].content == "压缩正文"
+    assert records[5].content == "😀🎉"
+    assert records[6].sender_name == "unknown"
     assert all(record.sent_at.isoformat().endswith("+08:00") for record in records)
     assert int(records[1].sent_at.timestamp()) == 1_700_000_001
     assert [(item.relative_path, item.code) for item in result.diagnostics] == [
@@ -295,3 +297,62 @@ def test_missing_message_rules_produces_adapter_diagnostic(tmp_path: Path) -> No
 
     assert list(result.messages) == []
     assert result.diagnostics[0].code == "ADAPTER_UNVERIFIED"
+
+
+def test_streams_empty_message_id_for_task9_fingerprint_dedup(tmp_path: Path) -> None:
+    shard = tmp_path / "empty-id.db"
+    _make_shard(
+        shard,
+        {"Msg_aa": [_row("", "alice", "alice", 1, 1, 0, "keep me")]},
+    )
+
+    records = list(iter_text_messages([shard], CONTACTS, ADAPTER).messages)
+
+    assert [(record.message_id, record.content) for record in records] == [
+        ("", "keep me")
+    ]
+
+
+def test_sql_null_content_is_not_exported_as_text(tmp_path: Path) -> None:
+    shard = tmp_path / "null.db"
+    _make_shard(
+        shard,
+        {
+            "Msg_aa": [
+                _row("null", "alice", "alice", 1, 1, 0, None),
+                _row("valid", "alice", "alice", 2, 1, 0, "valid"),
+            ]
+        },
+    )
+
+    records = list(iter_text_messages([shard], CONTACTS, ADAPTER).messages)
+
+    assert [(record.message_id, record.content) for record in records] == [
+        ("valid", "valid")
+    ]
+
+
+def test_group_sender_prefix_is_removed_before_xml_decode(tmp_path: Path) -> None:
+    shard = tmp_path / "group-xml.db"
+    _make_shard(
+        shard,
+        {
+            "Msg_aa": [
+                _row(
+                    "xml-group",
+                    "room@chatroom",
+                    "",
+                    1,
+                    1,
+                    49,
+                    "bob:\r\n<msg><text> 群 XML </text></msg>",
+                )
+            ]
+        },
+    )
+
+    records = list(iter_text_messages([shard], CONTACTS, ADAPTER).messages)
+
+    assert [(record.sender_id, record.sender_name, record.content) for record in records] == [
+        ("bob", "群内小鲍", " 群 XML ")
+    ]

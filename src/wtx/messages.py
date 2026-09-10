@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -31,7 +30,6 @@ from .schema import (
 
 FETCH_BATCH_SIZE = 1000
 MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
-MAX_RECENT_MESSAGE_IDS = 100_000
 SHANGHAI_TIMEZONE = timezone(timedelta(hours=8), "Asia/Shanghai")
 _MESSAGE_TABLE = re.compile(r"^Msg_[0-9A-Fa-f]+$")
 _GROUP_PREFIX = re.compile(r"^([^:\n]+):\n", re.DOTALL)
@@ -179,14 +177,19 @@ def _record(
         raw_content,
     ) = row
     mode = adapter.message_content_mode(message_type, message_subtype)
-    if mode is None:
+    if mode is None or raw_content is None:
         return None
-    message_id = _identifier(raw_message_id, "message_id")
+    message_id = (
+        "" if raw_message_id is None else _bounded_text(raw_message_id).strip()
+    )
     conversation_id = _identifier(raw_conversation_id, "conversation_id")
-    sender_id = _bounded_text(raw_sender_id).strip()
-    content = _decode_content(raw_content, mode)
+    sender_id = "" if raw_sender_id is None else _bounded_text(raw_sender_id).strip()
     is_group = conversation_id.endswith("@chatroom")
-    if is_group:
+    if is_group and mode in {"plain", "xml"}:
+        prefixed_content = _bounded_text(raw_content).replace("\r\n", "\n")
+        sender_id, raw_content = _group_sender(prefixed_content, sender_id)
+    content = _decode_content(raw_content, mode)
+    if is_group and mode == "zstd":
         sender_id, content = _group_sender(content, sender_id)
     if content == "":
         return None
@@ -228,7 +231,6 @@ def _iter_shard(
     profile: TableAdapter,
     adapter: Wechat411363Adapter,
     diagnostics: list[ShardDiagnostic],
-    seen_ids: OrderedDict[str, None],
 ) -> Iterator[MessageRecord]:
     with closing(open_readonly_database(path)) as connection:
         for shape in _message_shapes(connection, profile):
@@ -267,11 +269,8 @@ def _iter_shard(
                                 ShardDiagnostic(path.name, "ROW_INVALID", str(error))
                             )
                             continue
-                        if record is None or record.message_id in seen_ids:
+                        if record is None:
                             continue
-                        seen_ids[record.message_id] = None
-                        if len(seen_ids) > MAX_RECENT_MESSAGE_IDS:
-                            seen_ids.popitem(last=False)
                         yield record
             finally:
                 cursor.close()
@@ -299,12 +298,9 @@ def iter_text_messages(
         except AdapterProfileError as error:
             diagnostics.append(ShardDiagnostic("", "ADAPTER_UNVERIFIED", str(error)))
             return
-        seen_ids: OrderedDict[str, None] = OrderedDict()
         for path in paths:
             try:
-                yield from _iter_shard(
-                    path, contacts, profile, adapter, diagnostics, seen_ids
-                )
+                yield from _iter_shard(path, contacts, profile, adapter, diagnostics)
             except (sqlite3.DatabaseError, OSError) as error:
                 diagnostics.append(
                     ShardDiagnostic(path.name, "SHARD_UNREADABLE", str(error))
