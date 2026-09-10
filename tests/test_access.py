@@ -251,11 +251,63 @@ def test_unmatched_and_duplicate_candidates_have_sorted_stable_codes(tmp_path):
         discovery, Event()
     )
 
-    assert material.by_relative_path == {}
+    assert tuple(material.by_relative_path) == (
+        "db_storage/message/duplicate.db",
+    )
     assert tuple((item.relative_path, item.code) for item in material.diagnostics) == (
         ("db_storage/message/duplicate.db", "DUPLICATE_CANDIDATE"),
         ("db_storage/message/unmatched.db", "CANDIDATE_UNMATCHED"),
     )
+    with material.by_relative_path["db_storage/message/duplicate.db"] as secret:
+        assert secret.reveal() == expected
+
+
+def test_candidate_classification_is_independent_of_record_order(tmp_path):
+    discovery = _discovery(tmp_path)
+    mixed = discovery.db_storage / "message" / "mixed.db"
+    unmatched = discovery.db_storage / "message" / "unmatched.db"
+    expected = b"m" * 32
+    mixed.write_bytes(_page(expected, b"mixed"))
+    unmatched.write_bytes(_page(b"z" * 32, b"unmatched"))
+    records = (
+        _record(mixed, b"a" * 32),
+        _record(mixed, expected),
+        _record(mixed, expected),
+        _record(unmatched, b"b" * 32),
+        _record(unmatched, b"c" * 32),
+    )
+
+    def collect(ordered_records):
+        verifier_calls = []
+
+        def verifier(page, candidate):
+            verifier_calls.append(candidate)
+            return _verify(page, candidate)
+
+        material = Wechat411363AccessProvider(
+            SyntheticReadableRegionSource((b"".join(ordered_records),)),
+            verifier,
+        ).collect(discovery, Event())
+        revealed = {}
+        for path, value in material.by_relative_path.items():
+            with value as secret:
+                revealed[path] = secret.reveal()
+        return material.outcome, material.diagnostics, revealed, verifier_calls
+
+    forward = collect(records)
+    reversed_order = collect(tuple(reversed(records)))
+
+    assert forward == reversed_order
+    assert forward[0] is AccessOutcome.READY
+    assert forward[2] == {"db_storage/message/mixed.db": expected}
+    assert tuple((item.relative_path, item.code) for item in forward[1]) == (
+        ("db_storage/message/mixed.db", "CANDIDATE_UNMATCHED"),
+        ("db_storage/message/mixed.db", "DUPLICATE_CANDIDATE"),
+        ("db_storage/message/unmatched.db", "CANDIDATE_UNMATCHED"),
+        ("db_storage/message/unmatched.db", "CANDIDATE_UNMATCHED"),
+        ("db_storage/message/unmatched.db", "DUPLICATE_CANDIDATE"),
+    )
+    assert forward[3] == [b"a" * 32, expected, b"b" * 32, b"c" * 32]
 
 
 def test_every_temporary_candidate_buffer_is_zeroized(tmp_path, monkeypatch):
@@ -280,7 +332,8 @@ def test_every_temporary_candidate_buffer_is_zeroized(tmp_path, monkeypatch):
     assert len(candidate_buffers) == 2
     assert all(value == bytearray(len(value)) for value in candidate_buffers)
     assert [item.code for item in material.diagnostics] == [
-        "INVALID_CANDIDATE_LENGTH"
+        "DUPLICATE_CANDIDATE",
+        "INVALID_CANDIDATE_LENGTH",
     ]
     material.clear()
 
@@ -368,6 +421,78 @@ def test_cancellation_set_by_a_read_is_observed_before_returning_ready(tmp_path)
     assert material.recoverable is True
     assert [item.code for item in material.diagnostics] == ["COLLECTION_CANCELLED"]
     assert source.process.closed is True
+
+
+def test_verifier_cancellation_stops_before_next_candidate_and_zeroizes_batch(
+    tmp_path, monkeypatch
+):
+    discovery = _discovery(tmp_path)
+    cancel = Event()
+    records = []
+    expected_call = b"a" * 32
+    fixtures = (("c.db", b"c" * 32), ("b.db", b"b" * 32), ("a.db", expected_call))
+    for name, secret in fixtures:
+        database = discovery.db_storage / "message" / name
+        database.write_bytes(_page(secret, name.encode("ascii")))
+        records.append(_record(database, secret))
+    captured = []
+    real_feed = access._CipherRecordScanner.feed
+
+    def capturing_feed(scanner, payload):
+        batch = real_feed(scanner, payload)
+        captured.extend(candidate for _path, candidate in batch)
+        return batch
+
+    verifier_calls = []
+
+    def cancelling_verifier(page, candidate):
+        verifier_calls.append(candidate)
+        cancel.set()
+        return _verify(page, candidate)
+
+    monkeypatch.setattr(access._CipherRecordScanner, "feed", capturing_feed)
+    material = Wechat411363AccessProvider(
+        SyntheticReadableRegionSource((b"".join(records),)),
+        cancelling_verifier,
+    ).collect(discovery, cancel)
+
+    assert verifier_calls == [expected_call]
+    assert material.outcome is AccessOutcome.CANCELLED
+    assert material.by_relative_path == {}
+    assert [item.code for item in material.diagnostics] == ["COLLECTION_CANCELLED"]
+    assert len(captured) == 3
+    assert all(candidate == bytearray(32) for candidate in captured)
+
+
+def test_verifier_deadline_stops_before_next_candidate(tmp_path):
+    discovery = _discovery(tmp_path)
+    records = []
+    expected_call = b"a" * 32
+    for name, secret in (("b.db", b"b" * 32), ("a.db", expected_call)):
+        database = discovery.db_storage / "message" / name
+        database.write_bytes(_page(secret, name.encode("ascii")))
+        records.append(_record(database, secret))
+    now = [0.0]
+    verifier_calls = []
+
+    def slow_verifier(page, candidate):
+        verifier_calls.append(candidate)
+        now[0] = 2.0
+        return _verify(page, candidate)
+
+    material = Wechat411363AccessProvider(
+        SyntheticReadableRegionSource((b"".join(records),)),
+        slow_verifier,
+        max_elapsed_seconds=1.0,
+        clock=lambda: now[0],
+    ).collect(discovery, Event())
+
+    assert verifier_calls == [expected_call]
+    assert material.outcome is AccessOutcome.SCAN_LIMIT_REACHED
+    assert material.by_relative_path == {}
+    assert [item.code for item in material.diagnostics] == [
+        "SCAN_TIME_LIMIT_REACHED"
+    ]
 
 
 def test_process_disappearance_during_region_enumeration_is_recoverable(tmp_path):

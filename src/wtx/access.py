@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import struct
 import time
-from pathlib import Path
 from threading import Event
 from typing import Callable, Dict, Optional, Tuple
 
@@ -19,12 +17,16 @@ from .access_model import (
     ReadableRegion,
     ReadableRegionSource,
 )
+from .access_records import (
+    CONFIG_CIPHER_MAGIC,
+    CandidateCollection,
+    CipherRecordScanner as _CipherRecordScanner,
+)
 from .discovery import DiscoveryResult
 from .privacy import SecretBytes
 
 
 SUPPORTED_ACCESS_VERSION = "4.1.13.63"
-CONFIG_CIPHER_MAGIC = b"Config.Cipher\x00"
 PROCESS_TERMINATE = 0x0001
 PROCESS_VM_OPERATION = 0x0008
 PROCESS_VM_READ = 0x0010
@@ -35,9 +37,6 @@ DEFAULT_CHUNK_SIZE = 256 * 1024
 DEFAULT_MAX_SCAN_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_ELAPSED_SECONDS = 10.0
 DATABASE_HEADER_BYTES = 4096
-_RECORD_HEADER = struct.Struct("<HH")
-_MAX_PATH_BYTES = 4096
-_MAX_CANDIDATE_BYTES = 4096
 
 
 class UnsupportedVersionError(RuntimeError):
@@ -107,9 +106,8 @@ class Wechat411363AccessProvider:
         accepted: Dict[str, SecretBytes] = {}
         fingerprints: Dict[str, bytes] = {}
         diagnostics = []
-        seen_paths = set()
-        duplicate_paths = set()
         scanner = _CipherRecordScanner()
+        candidates = CandidateCollection(discovery.account_root, _zeroize)
         scanned_bytes = 0
         started = self._clock()
         try:
@@ -152,36 +150,46 @@ class Wechat411363AccessProvider:
                         payload = payload[:requested]
                     offset += len(payload)
                     scanned_bytes += len(payload)
-                    for raw_path, candidate in scanner.feed(payload):
-                        self._consider_candidate(
-                            discovery,
-                            raw_path,
-                            candidate,
-                            accepted,
-                            fingerprints,
-                            diagnostics,
-                            seen_paths,
-                            duplicate_paths,
-                        )
+                    batch = list(scanner.feed(payload))
+                    try:
+                        for index, (raw_path, candidate) in enumerate(batch):
+                            interruption = self._runtime_interruption(
+                                process, cancel, started
+                            )
+                            if interruption is not None:
+                                _clear_secrets(accepted)
+                                return interruption
+                            candidates.add(raw_path, candidate)
+                            batch[index] = (raw_path, None)
+                    finally:
+                        for _raw_path, pending in batch:
+                            if pending is not None:
+                                _zeroize(pending)
                 scanner.region_boundary()
         except ProcessLookupError:
             _clear_secrets(accepted)
             return _process_disappeared()
         else:
-            if cancel.is_set():
+            interruption = self._runtime_interruption(process, cancel, started)
+            if interruption is not None:
                 _clear_secrets(accepted)
-                return _interrupted(AccessOutcome.CANCELLED, "COLLECTION_CANCELLED")
-            if not _is_alive(process):
+                return interruption
+            diagnostics.extend(candidates.diagnostics())
+            interruption = self._verify_candidates(
+                candidates,
+                process,
+                cancel,
+                started,
+                accepted,
+                fingerprints,
+                diagnostics,
+            )
+            if interruption is not None:
                 _clear_secrets(accepted)
-                return _process_disappeared()
-            if self._clock() - started >= self._max_elapsed_seconds:
-                _clear_secrets(accepted)
-                return _interrupted(
-                    AccessOutcome.SCAN_LIMIT_REACHED,
-                    "SCAN_TIME_LIMIT_REACHED",
-                )
+                return interruption
         finally:
             scanner.clear()
+            candidates.clear()
             process.close()
 
         ordered_diagnostics = _ordered_diagnostics(diagnostics)
@@ -198,6 +206,22 @@ class Wechat411363AccessProvider:
         started: float,
         scanned_bytes: int,
     ) -> Optional[AccessMaterial]:
+        interruption = self._runtime_interruption(process, cancel, started)
+        if interruption is not None:
+            return interruption
+        if scanned_bytes >= self._max_scan_bytes:
+            return _interrupted(
+                AccessOutcome.SCAN_LIMIT_REACHED,
+                "SCAN_BYTE_LIMIT_REACHED",
+            )
+        return None
+
+    def _runtime_interruption(
+        self,
+        process: ReadableProcess,
+        cancel: Event,
+        started: float,
+    ) -> Optional[AccessMaterial]:
         if cancel.is_set():
             return _interrupted(AccessOutcome.CANCELLED, "COLLECTION_CANCELLED")
         if not _is_alive(process):
@@ -207,140 +231,62 @@ class Wechat411363AccessProvider:
                 AccessOutcome.SCAN_LIMIT_REACHED,
                 "SCAN_TIME_LIMIT_REACHED",
             )
-        if scanned_bytes >= self._max_scan_bytes:
-            return _interrupted(
-                AccessOutcome.SCAN_LIMIT_REACHED,
-                "SCAN_BYTE_LIMIT_REACHED",
-            )
         return None
 
-    def _consider_candidate(
+    def _verify_candidates(
         self,
-        discovery: DiscoveryResult,
-        raw_path: Optional[str],
-        candidate: bytearray,
+        candidates: CandidateCollection,
+        process: ReadableProcess,
+        cancel: Event,
+        started: float,
         accepted: Dict[str, SecretBytes],
         fingerprints: Dict[str, bytes],
         diagnostics: list,
-        seen_paths: set,
-        duplicate_paths: set,
-    ) -> None:
-        try:
-            location = _database_location(raw_path, discovery.account_root)
-            if isinstance(location, str):
-                diagnostics.append(AccessDiagnostic(location))
-                return
-            database_path, relative_path = location
-            if len(candidate) != 32:
-                diagnostics.append(
-                    AccessDiagnostic("INVALID_CANDIDATE_LENGTH", relative_path)
-                )
-                return
-            if relative_path in seen_paths:
-                if relative_path not in duplicate_paths:
-                    diagnostics.append(
-                        AccessDiagnostic("DUPLICATE_CANDIDATE", relative_path)
-                    )
-                    duplicate_paths.add(relative_path)
-                prior = accepted.pop(relative_path, None)
-                fingerprints.pop(relative_path, None)
-                if prior is not None:
-                    prior.clear()
-                return
-            seen_paths.add(relative_path)
-
+    ) -> Optional[AccessMaterial]:
+        for group in candidates.groups():
+            interruption = self._runtime_interruption(process, cancel, started)
+            if interruption is not None:
+                return interruption
             try:
-                with database_path.open("rb") as stream:
+                with group.database_path.open("rb") as stream:
                     page = stream.read(DATABASE_HEADER_BYTES)
             except OSError:
                 diagnostics.append(
-                    AccessDiagnostic("DATABASE_NOT_FOUND", relative_path)
+                    AccessDiagnostic("DATABASE_NOT_FOUND", group.relative_path)
                 )
-                return
-            candidate_copy = bytes(candidate)
-            try:
-                verified = self._verify_page(page, candidate_copy)
-            except Exception:
-                diagnostics.append(
-                    AccessDiagnostic("CANDIDATE_UNMATCHED", relative_path)
-                )
-                return
-            finally:
-                del candidate_copy
-            if not verified:
-                diagnostics.append(
-                    AccessDiagnostic("CANDIDATE_UNMATCHED", relative_path)
-                )
-                return
-            accepted[relative_path] = SecretBytes(bytes(candidate))
-            fingerprints[relative_path] = hashlib.sha256(candidate).digest()
-        finally:
-            _zeroize(candidate)
-
-
-class _CipherRecordScanner:
-    def __init__(self) -> None:
-        self._buffer = bytearray()
-
-    def feed(self, payload: bytes):
-        self._buffer.extend(payload)
-        records = []
-        magic_length = len(CONFIG_CIPHER_MAGIC)
-        while True:
-            start = self._buffer.find(CONFIG_CIPHER_MAGIC)
-            if start < 0:
-                discard = max(0, len(self._buffer) - magic_length + 1)
-                self._discard(discard)
-                break
-            if start:
-                self._discard(start)
-            header_end = magic_length + _RECORD_HEADER.size
-            if len(self._buffer) < header_end:
-                break
-            path_size, candidate_size = _RECORD_HEADER.unpack_from(
-                self._buffer, magic_length
-            )
-            if path_size > _MAX_PATH_BYTES or candidate_size > _MAX_CANDIDATE_BYTES:
-                self._discard(1)
                 continue
-            record_end = header_end + path_size + candidate_size
-            if len(self._buffer) < record_end:
-                break
-            path_bytes = bytes(self._buffer[header_end : header_end + path_size])
-            candidate = bytearray(self._buffer[header_end + path_size : record_end])
-            try:
-                raw_path = path_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                raw_path = None
-            self._discard(record_end)
-            records.append((raw_path, candidate))
-        return tuple(records)
-
-    def region_boundary(self) -> None:
-        self.clear()
-
-    def clear(self) -> None:
-        _zeroize(self._buffer)
-        self._buffer.clear()
-
-    def _discard(self, count: int) -> None:
-        for index in range(count):
-            self._buffer[index] = 0
-        del self._buffer[:count]
-
-
-def _database_location(raw_path: Optional[str], account_root: Path):
-    if raw_path is None or not raw_path or "\x00" in raw_path:
-        return "INVALID_RECORD_PATH"
-    root = Path(account_root).resolve()
-    untrusted = Path(raw_path)
-    candidate = untrusted if untrusted.is_absolute() else root / untrusted
-    try:
-        resolved = candidate.resolve()
-        relative = resolved.relative_to(root)
-    except (OSError, ValueError):
-        return "PATH_OUTSIDE_ACCOUNT"
-    return resolved, relative.as_posix()
+            interruption = self._runtime_interruption(process, cancel, started)
+            if interruption is not None:
+                return interruption
+            verified_candidates = []
+            for candidate in group.candidates:
+                interruption = self._runtime_interruption(process, cancel, started)
+                if interruption is not None:
+                    return interruption
+                candidate_copy = bytes(candidate)
+                try:
+                    verified = self._verify_page(page, candidate_copy)
+                except Exception:
+                    verified = False
+                finally:
+                    del candidate_copy
+                interruption = self._runtime_interruption(process, cancel, started)
+                if interruption is not None:
+                    return interruption
+                if verified:
+                    verified_candidates.append(candidate)
+                else:
+                    diagnostics.append(
+                        AccessDiagnostic(
+                            "CANDIDATE_UNMATCHED",
+                            group.relative_path,
+                        )
+                    )
+            if len(verified_candidates) == 1:
+                candidate = verified_candidates[0]
+                accepted[group.relative_path] = SecretBytes(bytes(candidate))
+                fingerprints[group.relative_path] = hashlib.sha256(candidate).digest()
+        return self._runtime_interruption(process, cancel, started)
 
 
 def _material_fingerprint(fingerprints: Dict[str, bytes]) -> str:
