@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional, Protocol, Sequence, Tuple
@@ -22,6 +23,16 @@ _REQUIRED_DATABASE_ROLES = ("message", "contact", "session")
 _PATH_KEY_PARTS = ("path", "dir", "save")
 _CONFIG_VALUE = re.compile(r"^\s*([^=:#]+?)\s*[:=]\s*(.*?)\s*$")
 _XML_VALUE = re.compile(r"<([^<>]*(?:path|dir|save)[^<>]*)>(.*?)</\1>", re.I)
+_ACCOUNT_HINT_OPTION = re.compile(
+    r"(?:^|\s)(?:--?|/)(?:account(?:[-_]id)?|wxid|user[-_]id)"
+    r"(?:\s*[=:]\s*|\s+)(?:\"([^\"]+)\"|([^\s]+))",
+    re.I,
+)
+_ACCOUNT_PATH_OPTION = re.compile(
+    r"(?:^|\s)(?:--?|/)[\w-]*(?:path|dir|save|profile)[\w-]*"
+    r"(?:\s*[=:]\s*|\s+)(?:\"([^\"]+)\"|([^\s]+))",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -160,10 +171,9 @@ def _first_valid_account(
             )
             if selected is not None:
                 return selected
-            # A process account hint prevents accidentally selecting a stale
-            # sibling account from a broad data-directory candidate.
-            if len(valid) > 1:
-                continue
+            # A process account hint prevents selecting stale candidates from
+            # either broad data directories or higher-priority direct paths.
+            continue
         if valid:
             return valid[0]
     return None
@@ -413,6 +423,86 @@ def _unique_paths(paths: Iterable[Path]) -> Tuple[Path, ...]:
     return tuple(result)
 
 
+def resolve_current_account_hint(pid: int, executable: Path) -> Optional[str]:
+    """Read account metadata from the running process command line, if exposed."""
+
+    try:
+        command_line = _read_windows_process_command_line(pid)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for match in _ACCOUNT_HINT_OPTION.finditer(command_line):
+        account_id = _normalize_account_id(match.group(1) or match.group(2))
+        if account_id is not None:
+            return account_id
+    for match in _ACCOUNT_PATH_OPTION.finditer(command_line):
+        account_id = _account_id_from_metadata_path(
+            match.group(1) or match.group(2), Path(executable).parent
+        )
+        if account_id is not None:
+            return account_id
+    return None
+
+
+def _normalize_account_id(value: str) -> Optional[str]:
+    account_id = value.strip().strip("\"'")
+    if (
+        not account_id
+        or account_id in (".", "..")
+        or "\x00" in account_id
+        or any(separator in account_id for separator in ("/", "\\"))
+    ):
+        return None
+    return account_id
+
+
+def _account_id_from_metadata_path(value: str, relative_to: Path) -> Optional[str]:
+    candidate = _path_from_value(value, relative_to)
+    if candidate is None:
+        return None
+    valid = [
+        account
+        for account in _account_roots_from_candidate(candidate)
+        if validate_account_root(account)
+    ]
+    account_ids = {account.name.casefold(): account.name for account in valid}
+    if len(account_ids) == 1:
+        return next(iter(account_ids.values()))
+    return None
+
+
+def _read_windows_process_command_line(pid: int) -> str:
+    """Query command-line metadata read-only through the Windows CIM provider."""
+
+    if os.name != "nt":
+        raise OSError("Windows process metadata is unavailable")
+    process_id = int(pid)
+    if process_id <= 0:
+        raise OSError("invalid process identifier")
+    script = (
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {}' "
+        "-ErrorAction Stop; if ($null -ne $p.CommandLine) "
+        "{{ [Console]::Out.Write($p.CommandLine) }}"
+    ).format(process_id)
+    completed = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        universal_newlines=True,
+        timeout=3,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if completed.returncode != 0:
+        raise OSError("process command-line metadata query failed")
+    return completed.stdout
+
+
 class WindowsProcessSource:
     """Enumerate Weixin.exe and read its file version through Win32 APIs."""
 
@@ -420,9 +510,17 @@ class WindowsProcessSource:
         self,
         process_enumerator: Optional[Callable[[], Iterable[Tuple[int, Path]]]] = None,
         version_reader: Optional[Callable[[Path], str]] = None,
+        account_hint_resolver: Optional[
+            Callable[[int, Path], Optional[str]]
+        ] = None,
     ) -> None:
         self._enumerate = process_enumerator or _enumerate_windows_processes
         self._read_version = version_reader or get_file_version
+        self._resolve_account_hint = (
+            account_hint_resolver
+            if account_hint_resolver is not None
+            else resolve_current_account_hint
+        )
 
     def running_wechat(self) -> Tuple[ProcessInfo, ...]:
         found = []
@@ -434,7 +532,22 @@ class WindowsProcessSource:
                 version = self._read_version(path)
             except OSError:
                 continue
-            found.append(ProcessInfo(pid=pid, executable=path, version=version))
+            account_id = None
+            if version == SUPPORTED_WECHAT_VERSION:
+                try:
+                    account_id = self._resolve_account_hint(pid, path)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if account_id is not None:
+                    account_id = _normalize_account_id(account_id)
+            found.append(
+                ProcessInfo(
+                    pid=pid,
+                    executable=path,
+                    version=version,
+                    account_id=account_id,
+                )
+            )
         return tuple(found)
 
 

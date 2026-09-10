@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
+import wtx.discovery as discovery
 
 from wtx.discovery import (
     CONFIG_SCAN_MAX_BYTES,
@@ -132,6 +133,21 @@ def test_current_account_identifier_from_process_config_beats_other_accounts(tmp
         FakeProcessSource(supported_process(account_id="wxid_current")),
         FakePathSource(accounts),
         FakePathSource(),
+        default_roots=(),
+    )
+
+    assert result.account_id == "wxid_current"
+    assert result.account_root == current.resolve()
+
+
+def test_known_account_identifier_skips_a_single_mismatched_candidate(tmp_path):
+    stale = make_account(tmp_path / "configured", "wxid_stale")
+    current = make_account(tmp_path / "registered", "wxid_current")
+
+    result = discover_current_account(
+        FakeProcessSource(supported_process(account_id="wxid_current")),
+        FakePathSource(stale),
+        FakePathSource(current),
         default_roots=(),
     )
 
@@ -273,3 +289,101 @@ def test_windows_process_source_uses_version_reader_for_real_executable():
         ProcessInfo(99, executable, "4.1.13.63"),
     )
     assert calls == [executable]
+
+
+def test_windows_process_source_calls_and_uses_injected_account_hint_resolver():
+    executable = Path(r"C:\Tencent\Weixin.exe")
+    calls = []
+
+    def resolve_account_hint(pid, path):
+        calls.append((pid, path))
+        return "wxid_current"
+
+    source = WindowsProcessSource(
+        process_enumerator=lambda: ((99, executable),),
+        version_reader=lambda _path: SUPPORTED_WECHAT_VERSION,
+        account_hint_resolver=resolve_account_hint,
+    )
+
+    assert source.running_wechat() == (
+        ProcessInfo(99, executable, SUPPORTED_WECHAT_VERSION, "wxid_current"),
+    )
+    assert calls == [(99, executable)]
+
+
+def test_windows_process_source_uses_production_account_hint_resolver(monkeypatch):
+    executable = Path(r"C:\Tencent\Weixin.exe")
+    calls = []
+
+    def resolve_account_hint(pid, path):
+        calls.append((pid, path))
+        return "wxid_current"
+
+    monkeypatch.setattr(discovery, "resolve_current_account_hint", resolve_account_hint)
+    source = WindowsProcessSource(
+        process_enumerator=lambda: ((99, executable),),
+        version_reader=lambda _path: SUPPORTED_WECHAT_VERSION,
+    )
+
+    assert source.running_wechat()[0].account_id == "wxid_current"
+    assert calls == [(99, executable)]
+
+
+def test_production_account_hint_resolver_reads_command_line_path_metadata(
+    monkeypatch, tmp_path
+):
+    executable = Path(r"C:\Tencent\Weixin.exe")
+    account = make_account(tmp_path)
+    calls = []
+
+    def read_command_line(pid):
+        calls.append(pid)
+        return '"{}" --user-data-dir "{}"'.format(executable, account)
+
+    monkeypatch.setattr(discovery, "_read_windows_process_command_line", read_command_line)
+
+    assert discovery.resolve_current_account_hint(99, executable) == account.name
+    assert calls == [99]
+
+
+def test_production_account_hint_resolver_has_deterministic_none_fallback(monkeypatch):
+    executable = Path(r"C:\Tencent\Weixin.exe")
+    monkeypatch.setattr(
+        discovery,
+        "_read_windows_process_command_line",
+        lambda _pid: '"{}" --mode normal'.format(executable),
+    )
+
+    assert discovery.resolve_current_account_hint(99, executable) is None
+
+
+def test_windows_process_source_uses_none_when_account_hint_is_unavailable():
+    executable = Path(r"C:\Tencent\Weixin.exe")
+
+    def unavailable(_pid, _path):
+        raise OSError("metadata unavailable")
+
+    source = WindowsProcessSource(
+        process_enumerator=lambda: ((99, executable),),
+        version_reader=lambda _path: SUPPORTED_WECHAT_VERSION,
+        account_hint_resolver=unavailable,
+    )
+
+    assert source.running_wechat() == (
+        ProcessInfo(99, executable, SUPPORTED_WECHAT_VERSION, None),
+    )
+
+
+def test_windows_process_source_does_not_resolve_account_for_unsupported_version():
+    executable = Path(r"C:\Tencent\Weixin.exe")
+    calls = []
+    source = WindowsProcessSource(
+        process_enumerator=lambda: ((99, executable),),
+        version_reader=lambda _path: "4.1.12.1",
+        account_hint_resolver=lambda pid, path: calls.append((pid, path)),
+    )
+
+    assert source.running_wechat() == (
+        ProcessInfo(99, executable, "4.1.12.1", None),
+    )
+    assert calls == []
