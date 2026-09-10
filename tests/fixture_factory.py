@@ -103,6 +103,51 @@ def create_encrypted_wal_fixture(
     return source, {source.name: FIXTURE_SECRET}
 
 
+def create_encrypted_restart_wal_fixture(
+    root: Path,
+) -> Tuple[Path, Dict[str, bytes]]:
+    """Use SQLite RESTART to leave stale physical frames after a valid prefix."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    source = root / "snapshot.db"
+    _create_plain_database(source)
+    _add_reserved_bytes(source, Wechat411363Adapter.parameters.reserve_size)
+    connection = sqlite3.connect(source)
+    try:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        for index in range(20):
+            connection.execute(
+                "INSERT INTO messages(sender, created_at, content) VALUES (?, ?, ?)",
+                ("alice", 1_700_001_000 + index, "before-restart-{}".format(index)),
+            )
+            connection.commit()
+        wal_path = source.with_name(source.name + "-wal")
+        old_size = wal_path.stat().st_size
+        checkpoint = connection.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()
+        assert checkpoint is not None and checkpoint[0] == 0
+        connection.execute(
+            "INSERT INTO messages(sender, created_at, content) VALUES (?, ?, ?)",
+            ("alice", 1_700_002_000, "restart-current"),
+        )
+        connection.commit()
+        assert wal_path.stat().st_size == old_size
+        assert connection.execute(
+            "SELECT content FROM messages ORDER BY id DESC LIMIT 1"
+        ).fetchone() == ("restart-current",)
+        main_plain = source.read_bytes()
+        wal_plain = wal_path.read_bytes()
+    finally:
+        connection.close()
+    params = Wechat411363Adapter.parameters
+    salt = bytes(range(16, 16 + params.salt_size))
+    source.write_bytes(encrypt_database_bytes(main_plain, FIXTURE_SECRET, params, salt=salt))
+    source.with_name(source.name + "-wal").write_bytes(
+        _encrypt_wal_bytes(wal_plain, FIXTURE_SECRET, params, salt)
+    )
+    return source, {source.name: FIXTURE_SECRET}
+
+
 def encrypt_database_bytes(
     plaintext: bytes,
     secret: bytes,
@@ -189,12 +234,13 @@ def _encrypt_wal_bytes(
 
 
 def corrupt_wal_page_hmac_with_valid_checksum(
-    encrypted: bytes, params: CipherParameters
+    encrypted: bytes, params: CipherParameters, *, frame_index: int = 1
 ) -> bytes:
     """Change one page HMAC while retaining valid outer WAL checksums."""
 
     output = bytearray(encrypted)
-    output[32 + 24 + params.page_size - 1] ^= 1
+    frame_size = 24 + params.page_size
+    output[32 + (frame_index - 1) * frame_size + 24 + params.page_size - 1] ^= 1
     magic = int.from_bytes(output[:4], "big")
     byteorder = "little" if magic == 0x377F0682 else "big"
     checksum = _wal_checksum(output[:24], (0, 0), byteorder)
@@ -204,7 +250,7 @@ def corrupt_wal_page_hmac_with_valid_checksum(
         page = output[position + 24 : position + 24 + params.page_size]
         checksum = _wal_checksum(bytes(frame_header[:8]) + bytes(page), checksum, byteorder)
         output[position + 16 : position + 24] = struct.pack(">II", *checksum)
-        position += 24 + params.page_size
+        position += frame_size
     return bytes(output)
 
 

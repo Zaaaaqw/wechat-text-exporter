@@ -217,13 +217,14 @@ def _merge_wal(
         return
     if stat.S_ISLNK(wal_state.st_mode) or not stat.S_ISREG(wal_state.st_mode):
         raise DecodeError("WAL_HEADER_INVALID")
+    if wal_state.st_size == 0:
+        return
     frame_size = WAL_FRAME_HEADER_SIZE + params.page_size
     if wal_state.st_size < WAL_HEADER_SIZE:
         raise DecodeError("WAL_TRUNCATED")
     payload_size = wal_state.st_size - WAL_HEADER_SIZE
-    if payload_size % frame_size:
-        raise DecodeError("WAL_TRUNCATED")
     frame_count = payload_size // frame_size
+    has_partial_frame = payload_size % frame_size != 0
     base_pages = decoded.tell() // params.page_size
     max_pages = base_pages + frame_count
     with wal_path.open("rb") as wal_stream:
@@ -246,6 +247,7 @@ def _merge_wal(
             mode="w+b", dir=str(Path(decoded.name).parent), prefix=".wtx-wal-"
         ) as staged:
             staged_count = 0
+            valid_frames = 0
             for frame_index in range(1, frame_count + 1):
                 _check_cancel(cancel)
                 frame_header = wal_stream.read(WAL_FRAME_HEADER_SIZE)
@@ -254,17 +256,27 @@ def _merge_wal(
                     len(frame_header) != WAL_FRAME_HEADER_SIZE
                     or len(page) != params.page_size
                 ):
-                    raise DecodeError("WAL_TRUNCATED")
+                    if valid_frames == 0:
+                        raise DecodeError("WAL_TRUNCATED")
+                    break
                 page_number, commit_size = struct.unpack(">II", frame_header[:8])
                 if frame_header[8:16] != wal_salt:
-                    raise DecodeError("WAL_SALT_MISMATCH", "frame={}".format(frame_index))
-                checksum = _wal_checksum(
+                    if valid_frames == 0:
+                        raise DecodeError(
+                            "WAL_SALT_MISMATCH", "frame={}".format(frame_index)
+                        )
+                    break
+                next_checksum = _wal_checksum(
                     frame_header[:8] + page, checksum, checksum_order
                 )
-                if checksum != struct.unpack(">II", frame_header[16:24]):
-                    raise DecodeError(
-                        "WAL_CHECKSUM_FAILED", "frame={}".format(frame_index)
-                    )
+                if next_checksum != struct.unpack(">II", frame_header[16:24]):
+                    if valid_frames == 0:
+                        raise DecodeError(
+                            "WAL_CHECKSUM_FAILED", "frame={}".format(frame_index)
+                        )
+                    break
+                checksum = next_checksum
+                valid_frames += 1
                 if page_number == 0 or page_number > max_pages:
                     raise DecodeError("WAL_PAGE_INVALID", "frame={}".format(frame_index))
                 if page_number == 1 and page[: params.salt_size] != main_salt:
@@ -287,7 +299,7 @@ def _merge_wal(
                     staged.seek(0)
                     staged.truncate(0)
                     staged_count = 0
-            if wal_stream.read(1):
+            if has_partial_frame and valid_frames == 0:
                 raise DecodeError("WAL_TRUNCATED")
 
 

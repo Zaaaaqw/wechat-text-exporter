@@ -12,6 +12,7 @@ from fixture_factory import (
     authenticate_changed_ciphertext,
     corrupt_wal_page_hmac_with_valid_checksum,
     create_encrypted_fixture,
+    create_encrypted_restart_wal_fixture,
     create_encrypted_wal_fixture,
 )
 from wtx.sqlcipher import (
@@ -344,6 +345,106 @@ def test_valid_uncommitted_wal_tail_is_ignored(tmp_path: Path) -> None:
     finally:
         connection.close()
     assert contents == [("hello",), ("second page fixture",), ("wal-only",)]
+
+
+def test_restart_checkpoint_stale_physical_tail_is_ignored(tmp_path: Path) -> None:
+    source, keys = create_encrypted_restart_wal_fixture(tmp_path)
+    target = tmp_path / "decoded.db"
+
+    decode_database(
+        source,
+        target,
+        keys[source.name],
+        Wechat411363Adapter.parameters,
+        Event(),
+    )
+
+    connection = sqlite3.connect(target)
+    try:
+        contents = [
+            row[0]
+            for row in connection.execute(
+                "SELECT content FROM messages ORDER BY id"
+            ).fetchall()
+        ]
+    finally:
+        connection.close()
+    assert "before-restart-19" in contents
+    assert contents[-1] == "restart-current"
+
+
+def test_zero_byte_wal_is_an_empty_companion(tmp_path: Path) -> None:
+    source, keys = create_encrypted_fixture(tmp_path)
+    source.with_name(source.name + "-wal").write_bytes(b"")
+    target = tmp_path / "decoded.db"
+
+    decode_database(
+        source,
+        target,
+        keys[source.name],
+        Wechat411363Adapter.parameters,
+        Event(),
+    )
+
+    assert target.read_bytes().startswith(b"SQLite format 3\x00")
+
+
+@pytest.mark.parametrize("boundary", ["partial", "checksum"])
+def test_outer_wal_damage_after_commit_ends_valid_prefix(
+    tmp_path: Path, boundary: str
+) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path, uncommitted_tail=True)
+    wal = source.with_name(source.name + "-wal")
+    raw = bytearray(wal.read_bytes())
+    frame_size = 24 + Wechat411363Adapter.parameters.page_size
+    if boundary == "partial":
+        # Keep the first committed frame and replace the old tail with a fragment.
+        raw = raw[: 32 + frame_size] + b"partial"
+    else:
+        # The second frame is outside the last valid commit prefix.
+        raw[32 + frame_size + 16] ^= 1
+    wal.write_bytes(raw)
+    target = tmp_path / "decoded.db"
+
+    decode_database(
+        source,
+        target,
+        keys[source.name],
+        Wechat411363Adapter.parameters,
+        Event(),
+    )
+
+    connection = sqlite3.connect(target)
+    try:
+        contents = connection.execute(
+            "SELECT content FROM messages ORDER BY id"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert contents == [("hello",), ("second page fixture",), ("wal-only",)]
+
+
+def test_inner_page_auth_failure_after_commit_remains_hard(tmp_path: Path) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path, uncommitted_tail=True)
+    wal = source.with_name(source.name + "-wal")
+    wal.write_bytes(
+        corrupt_wal_page_hmac_with_valid_checksum(
+            wal.read_bytes(), Wechat411363Adapter.parameters, frame_index=2
+        )
+    )
+    target = tmp_path / "decoded.db"
+
+    with pytest.raises(DecodeError) as caught:
+        decode_database(
+            source,
+            target,
+            keys[source.name],
+            Wechat411363Adapter.parameters,
+            Event(),
+        )
+
+    assert caught.value.code == "WAL_AUTHENTICATION_FAILED"
+    assert not target.exists()
 
 
 def test_cancellation_while_entering_wal_merge_cleans_owned_temp(
