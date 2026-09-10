@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
+import wtx.discovery_sources as discovery_sources
 import wtx.discovery_windows as discovery_windows
 
 from wtx.discovery import (
@@ -338,6 +339,124 @@ def test_config_scanner_clamps_entry_cap_to_safe_maximum(tmp_path):
     )
 
     assert source.max_entries == CONFIG_SCAN_MAX_ENTRIES
+
+
+class OrderedScandir:
+    def __init__(self, entries):
+        self.entries = entries
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def __iter__(self):
+        return iter(self.entries)
+
+
+def test_config_candidate_order_is_independent_of_scandir_order(
+    monkeypatch, tmp_path
+):
+    first_account = make_account(tmp_path / "data", "a_account")
+    second_account = make_account(tmp_path / "data", "b_account")
+    config_root = tmp_path / "config"
+    config_root.mkdir()
+    (config_root / "a.ini").write_text(
+        "save_path={}".format(first_account), encoding="utf-8"
+    )
+    (config_root / "b.ini").write_text(
+        "save_path={}".format(second_account), encoding="utf-8"
+    )
+    real_scandir = discovery_sources.os.scandir
+
+    def scandir_in_order(reverse):
+        def scan(directory):
+            with real_scandir(directory) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name, reverse=reverse)
+            return OrderedScandir(ordered)
+
+        return scan
+
+    monkeypatch.setattr(discovery_sources.os, "scandir", scandir_in_order(False))
+    forward = CurrentUserConfigSource(roots=(config_root,)).candidate_roots()
+    monkeypatch.setattr(discovery_sources.os, "scandir", scandir_in_order(True))
+    reverse = CurrentUserConfigSource(roots=(config_root,)).candidate_roots()
+
+    assert forward == reverse == (first_account, second_account)
+
+
+def test_account_container_child_scan_stops_at_entry_cap(monkeypatch, tmp_path):
+    yielded = []
+
+    class Entry:
+        def __init__(self, index):
+            self.name = "account-{:05d}".format(index)
+            self.path = str(tmp_path / self.name)
+
+        def is_dir(self, follow_symlinks=False):
+            return True
+
+    class ManyEntries(OrderedScandir):
+        def __init__(self):
+            pass
+
+        def __iter__(self):
+            for index in range(CONFIG_SCAN_MAX_ENTRIES + 50):
+                yielded.append(index)
+                yield Entry(index)
+
+    monkeypatch.setattr(discovery_sources.os, "scandir", lambda _path: ManyEntries())
+
+    accounts = tuple(discovery_sources._account_roots_from_candidate(tmp_path))
+
+    assert len(yielded) == CONFIG_SCAN_MAX_ENTRIES
+    assert len(accounts) == CONFIG_SCAN_MAX_ENTRIES + 1
+
+
+def test_config_entry_cap_is_shared_with_nested_directory_scan(monkeypatch, tmp_path):
+    yielded = []
+    config_root = tmp_path / "config"
+    nested = config_root / "a-nested"
+
+    class Entry:
+        def __init__(self, path, is_directory=False):
+            self.path = str(path)
+            self.name = path.name
+            self._is_directory = is_directory
+
+        def is_symlink(self):
+            return False
+
+        def is_file(self, follow_symlinks=False):
+            return not self._is_directory
+
+        def is_dir(self, follow_symlinks=False):
+            return self._is_directory
+
+    def scan(directory):
+        directory = Path(directory)
+
+        def entries():
+            if directory == config_root:
+                yielded.append(("root", 0))
+                yield Entry(nested, is_directory=True)
+                for index in range(CONFIG_SCAN_MAX_ENTRIES - 1):
+                    yielded.append(("root", index + 1))
+                    yield Entry(config_root / "z-{:05d}.ini".format(index))
+            else:
+                for index in range(CONFIG_SCAN_MAX_ENTRIES):
+                    yielded.append(("nested", index))
+                    yield Entry(nested / "n-{:05d}.ini".format(index))
+
+        return OrderedScandir(entries())
+
+    monkeypatch.setattr(discovery_sources.os, "scandir", scan)
+    source = CurrentUserConfigSource(roots=(config_root,))
+
+    assert source.candidate_roots() == ()
+    assert source.entries_seen == CONFIG_SCAN_MAX_ENTRIES
+    assert len(yielded) == CONFIG_SCAN_MAX_ENTRIES
 
 
 class FakeRegistryKey:

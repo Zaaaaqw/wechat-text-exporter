@@ -34,6 +34,29 @@ def validate_account_root(path: Path) -> bool:
         return False
 
 
+def _bounded_sorted_entries(directory: Path, limit: int) -> Tuple[os.DirEntry, ...]:
+    entries = []
+    if limit <= 0:
+        return ()
+    try:
+        with os.scandir(directory) as scanned:
+            for entry in scanned:
+                entries.append(entry)
+                if len(entries) >= limit:
+                    break
+    except OSError:
+        pass
+    return tuple(
+        sorted(
+            entries,
+            key=lambda entry: (
+                entry.name.casefold(),
+                os.path.normcase(os.path.abspath(entry.path)).casefold(),
+            ),
+        )
+    )
+
+
 def _account_roots_from_candidate(candidate: Path) -> Iterator[Path]:
     seen = set()
 
@@ -53,16 +76,18 @@ def _account_roots_from_candidate(candidate: Path) -> Iterator[Path]:
         if child.is_dir():
             containers.append(child)
 
+    remaining = CONFIG_SCAN_MAX_ENTRIES
     for container in containers:
-        try:
-            children = sorted(
-                (item for item in container.iterdir() if item.is_dir()),
-                key=lambda item: item.name.casefold(),
-            )
-        except OSError:
-            continue
-        for child in children:
-            yield from emit(child)
+        entries = _bounded_sorted_entries(container, remaining)
+        remaining -= len(entries)
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    yield from emit(Path(entry.path))
+            except OSError:
+                continue
+        if remaining <= 0:
+            return
 
 
 def default_account_roots() -> Tuple[Path, ...]:
@@ -144,30 +169,19 @@ class CurrentUserConfigSource:
     def _walk_files(self, directory: Path, depth: int) -> Iterator[Path]:
         if self.entries_seen >= self.max_entries:
             return
-        try:
-            entries = os.scandir(directory)
-        except OSError:
-            return
-        try:
-            with entries:
-                for entry in entries:
-                    if self.entries_seen >= self.max_entries:
-                        return
-                    self.entries_seen += 1
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_file(follow_symlinks=False):
-                            yield Path(entry.path)
-                        elif (
-                            entry.is_dir(follow_symlinks=False)
-                            and depth < self.max_depth
-                        ):
-                            yield from self._walk_files(Path(entry.path), depth + 1)
-                    except OSError:
-                        continue
-        except OSError:
-            return
+        remaining = self.max_entries - self.entries_seen
+        entries = _bounded_sorted_entries(directory, remaining)
+        self.entries_seen += len(entries)
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    yield Path(entry.path)
+                elif entry.is_dir(follow_symlinks=False) and depth < self.max_depth:
+                    yield from self._walk_files(Path(entry.path), depth + 1)
+            except OSError:
+                continue
 
 
 def _current_user_config_roots() -> Tuple[Path, ...]:
