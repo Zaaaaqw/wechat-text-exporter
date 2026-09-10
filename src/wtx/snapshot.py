@@ -114,11 +114,9 @@ class SnapshotService:
         self._check_cancelled(cancel)
         self._validate_destination(source_root, destination_root)
         self._ensure_wechat_exited()
-
         reused = self._load_valid_snapshot(destination_root, source_root, cancel)
         if reused is not None:
             return reused
-
         sources = self.enumerate_files(source_root)
         if not sources:
             raise SnapshotError("NO_DATABASES", str(source_root))
@@ -133,14 +131,12 @@ class SnapshotService:
                 available_bytes=available,
             )
         self._check_cancelled(cancel)
-
         destination_root.mkdir(parents=True, exist_ok=True)
         marker = destination_root / INCOMPLETE_NAME
         manifest_path = destination_root / MANIFEST_NAME
         if manifest_path.exists():
             os.replace(str(manifest_path), str(marker))
         self._write_state(marker, {"state": "incomplete"})
-
         hashes = {}
         copied = []
         entries = []
@@ -159,7 +155,6 @@ class SnapshotService:
                     "size": target_path.stat().st_size,
                 }
             )
-
         self._check_cancelled(cancel)
         self._ensure_wechat_exited()
         self._verify_sources_unchanged(source_root, sources, hashes, cancel)
@@ -234,15 +229,18 @@ class SnapshotService:
         cancel: Event,
     ) -> None:
         self._check_cancelled(cancel)
-        if tuple(sources) != self.enumerate_files(source_root):
+        if not _source_paths_match(source_root, sources):
             raise SnapshotError("SOURCE_CHANGED", str(source_root))
+        before = _source_identities(sources, cancel)
         for source_path in sources:
             self._check_cancelled(cancel)
             relative = source_path.relative_to(source_root).as_posix()
             if _sha256_file(source_path, cancel) != copy_hashes[relative]:
                 raise SnapshotError("SOURCE_CHANGED", str(source_path))
             self._check_cancelled(cancel)
-        if tuple(sources) != self.enumerate_files(source_root):
+        if not _source_paths_match(source_root, sources):
+            raise SnapshotError("SOURCE_CHANGED", str(source_root))
+        if before != _source_identities(sources, cancel):
             raise SnapshotError("SOURCE_CHANGED", str(source_root))
         self._check_cancelled(cancel)
 
@@ -354,8 +352,33 @@ def _free_bytes(usage: object) -> int:
         return int(usage[2])  # type: ignore[index]
 
 
-def _file_identity(stat_result: os.stat_result) -> Tuple[int, int]:
-    return stat_result.st_size, stat_result.st_mtime_ns
+def _file_identity(stat_result: os.stat_result) -> tuple:
+    return (
+        getattr(stat_result, "st_dev", None), getattr(stat_result, "st_ino", None),
+        stat_result.st_size,
+        stat_result.st_mtime_ns, stat_result.st_ctime_ns,
+    )
+
+
+def _source_paths_match(root: Path, expected: Sequence[Path]) -> bool:
+    try:
+        return tuple(expected) == SnapshotService.enumerate_files(root)
+    except (OSError, SnapshotError):
+        return False
+
+
+def _source_identities(paths: Sequence[Path], cancel: Event) -> tuple:
+    identities = []
+    for path in paths:
+        if cancel.is_set():
+            raise SnapshotError("CANCELLED")
+        try:
+            resolved = path.resolve(strict=True)
+            state = resolved.stat()
+            identities.append((str(resolved),) + _file_identity(state))
+        except (OSError, RuntimeError) as error:
+            raise SnapshotError("SOURCE_CHANGED", str(path)) from error
+    return tuple(identities)
 
 
 def _default_process_names() -> Tuple[str, ...]:

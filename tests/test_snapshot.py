@@ -279,6 +279,64 @@ def test_first_source_mutated_after_second_copy_never_publishes_complete(tmp_pat
     assert not (destination / MANIFEST_NAME).exists()
 
 
+def test_first_source_mutated_while_second_final_hash_never_completes(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "db_storage"
+    source.mkdir()
+    first = source / "a.db"
+    second = source / "b.db"
+    first.write_bytes(b"first database")
+    second.write_bytes(b"second database")
+    destination = tmp_path / "snapshot"
+    original = snapshot_module._sha256_file
+    calls = 0
+
+    def mutate_first_during_second_final_hash(path, event=None):
+        nonlocal calls
+        calls += 1
+        if calls == 6 and path == second:
+            first.write_bytes(b"changed during final pass")
+        return original(path, event)
+
+    monkeypatch.setattr(
+        snapshot_module, "_sha256_file", mutate_first_during_second_final_hash
+    )
+
+    with pytest.raises(SnapshotError) as raised:
+        _service().create(_discovery(source), destination, Event())
+
+    assert raised.value.code == "SOURCE_CHANGED"
+    assert calls == 6
+    assert (destination / INCOMPLETE_NAME).is_file()
+    assert not (destination / MANIFEST_NAME).exists()
+
+
+def test_final_source_identity_failure_is_typed_and_keeps_incomplete(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "db_storage"
+    source.mkdir()
+    database = source / "a.db"
+    database.write_bytes(b"database")
+    destination = tmp_path / "snapshot"
+    original = Path.resolve
+
+    def fail_database_identity(path, *args, **kwargs):
+        if path == database:
+            raise OSError("fixture identity failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_database_identity)
+
+    with pytest.raises(SnapshotError) as raised:
+        _service().create(_discovery(source), destination, Event())
+
+    assert raised.value.code == "SOURCE_CHANGED"
+    assert (destination / INCOMPLETE_NAME).is_file()
+    assert not (destination / MANIFEST_NAME).exists()
+
+
 def test_cancellation_during_final_source_rehash_keeps_snapshot_incomplete(
     tmp_path, monkeypatch
 ):
