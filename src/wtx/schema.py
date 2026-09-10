@@ -105,37 +105,103 @@ class TableAdapter:
 
 
 @dataclass(frozen=True)
+class Wechat411363MessageAdapter:
+    """Explicit message semantics; real 4.1.13.63 codes await Task 16."""
+
+    content_rules: Tuple[Tuple[str, str, str], ...]
+    direction_rules: Tuple[Tuple[str, str], ...]
+    local_account_id: str
+    real_database_verified: bool = False
+    version: str = field(default="4.1.13.63", init=False)
+
+    def __post_init__(self) -> None:
+        content_rules = tuple(tuple(item) for item in self.content_rules)
+        direction_rules = tuple(tuple(item) for item in self.direction_rules)
+        object.__setattr__(self, "content_rules", content_rules)
+        object.__setattr__(self, "direction_rules", direction_rules)
+        if (
+            not isinstance(self.local_account_id, str)
+            or not self.local_account_id.strip()
+        ):
+            raise AdapterProfileError("local account id must be non-empty text")
+        object.__setattr__(self, "local_account_id", self.local_account_id.strip())
+
+        content_pairs: set[tuple[str, str]] = set()
+        for rule in content_rules:
+            if len(rule) != 3:
+                raise AdapterProfileError("content rules require type, subtype, and mode")
+            message_type, subtype, mode = rule
+            pair = (str(message_type), str(subtype))
+            if pair in content_pairs:
+                raise AdapterProfileError("message type/subtype rules must be unique")
+            if mode not in {"plain", "xml", "zstd"}:
+                raise AdapterProfileError(f"unsupported message content mode: {mode!r}")
+            content_pairs.add(pair)
+
+        direction_codes: set[str] = set()
+        roles: set[str] = set()
+        for rule in direction_rules:
+            if len(rule) != 2:
+                raise AdapterProfileError("direction rules require code and role")
+            code, role = rule
+            normalized_code = str(code)
+            if normalized_code in direction_codes or role in roles:
+                raise AdapterProfileError("message direction rules must be unique")
+            if role not in {"incoming", "outgoing"}:
+                raise AdapterProfileError(f"unsupported message direction: {role!r}")
+            direction_codes.add(normalized_code)
+            roles.add(role)
+        if roles != {"incoming", "outgoing"}:
+            raise AdapterProfileError("incoming and outgoing direction rules are required")
+
+    def content_mode(self, message_type: object, subtype: object) -> str | None:
+        pair = (str(message_type), str(subtype))
+        for rule_type, rule_subtype, mode in self.content_rules:
+            if pair == (str(rule_type), str(rule_subtype)):
+                return mode
+        return None
+
+    def sender_id(
+        self,
+        stored_sender_id: str,
+        prefixed_sender_id: str | None,
+        direction: object,
+    ) -> str | None:
+        role = next(
+            (
+                rule_role
+                for code, rule_role in self.direction_rules
+                if str(code) == str(direction)
+            ),
+            None,
+        )
+        if role == "outgoing":
+            return self.local_account_id
+        if role != "incoming":
+            return None
+        if prefixed_sender_id and stored_sender_id:
+            return (
+                prefixed_sender_id
+                if prefixed_sender_id == stored_sender_id
+                else None
+            )
+        return prefixed_sender_id or stored_sender_id or None
+
+
+@dataclass(frozen=True)
 class Wechat411363Adapter:
     """Explicit 4.1.13.63 profile; real mappings are verified in Task 16."""
 
     tables: Tuple[TableAdapter, ...]
     real_database_verified: bool = False
-    # Synthetic rules are injected by parser tests.  The real 4.1.13.63
-    # type/subtype mapping intentionally remains empty until Task 16 verifies it.
-    message_rules: Tuple[Tuple[str, str, str], ...] = ()
+    message: Wechat411363MessageAdapter | None = None
     version: str = field(default="4.1.13.63", init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tables", tuple(self.tables))
-        object.__setattr__(
-            self,
-            "message_rules",
-            tuple(tuple(item) for item in self.message_rules),
-        )
         roles = tuple(table.role for table in self.tables)
         if len(set(roles)) != len(roles):
             raise AdapterProfileError("each database role may have only one table adapter")
-        pairs: set[tuple[str, str]] = set()
-        for rule in self.message_rules:
-            if len(rule) != 3:
-                raise AdapterProfileError("message rules must contain type, subtype, and mode")
-            message_type, subtype, mode = rule
-            pair = (str(message_type), str(subtype))
-            if pair in pairs:
-                raise AdapterProfileError("message type/subtype rules must be unique")
-            if mode not in {"plain", "xml", "zstd"}:
-                raise AdapterProfileError(f"unsupported message content mode: {mode!r}")
-            pairs.add(pair)
 
     def table(self, role: DatabaseRole) -> TableAdapter:
         for table in self.tables:
@@ -146,11 +212,25 @@ class Wechat411363Adapter:
     def message_content_mode(self, message_type: object, subtype: object) -> str | None:
         """Classify a row using only explicit, version-scoped adapter rules."""
 
-        pair = (str(message_type), str(subtype))
-        for rule_type, rule_subtype, mode in self.message_rules:
-            if pair == (str(rule_type), str(rule_subtype)):
-                return mode
-        return None
+        return (
+            None
+            if self.message is None
+            else self.message.content_mode(message_type, subtype)
+        )
+
+    def message_sender_id(
+        self,
+        stored_sender_id: str,
+        prefixed_sender_id: str | None,
+        direction: object,
+    ) -> str | None:
+        return (
+            None
+            if self.message is None
+            else self.message.sender_id(
+                stored_sender_id, prefixed_sender_id, direction
+            )
+        )
 
 
 def _database_uri(path: Path) -> str:

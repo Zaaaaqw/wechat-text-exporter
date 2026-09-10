@@ -9,7 +9,12 @@ import zstandard
 from wtx.contacts import Contact, ContactDirectory, GroupMember
 from wtx.domain import ConversationType
 from wtx.messages import MAX_DECOMPRESSED_BYTES, iter_text_messages
-from wtx.schema import DatabaseRole, TableAdapter, Wechat411363Adapter
+from wtx.schema import (
+    DatabaseRole,
+    TableAdapter,
+    Wechat411363Adapter,
+    Wechat411363MessageAdapter,
+)
 
 
 MESSAGE_PROFILE = TableAdapter(
@@ -21,18 +26,28 @@ MESSAGE_PROFILE = TableAdapter(
         ("sent_at", "create_time"),
         ("message_type", "type"),
         ("message_subtype", "subtype"),
+        ("direction", "is_sender"),
         ("content", "body"),
     ),
 )
 ADAPTER = Wechat411363Adapter(
     (MESSAGE_PROFILE,),
-    message_rules=(("1", "0", "plain"), ("1", "49", "xml"), ("1", "100", "zstd")),
+    message=Wechat411363MessageAdapter(
+        content_rules=(
+            ("1", "0", "plain"),
+            ("1", "49", "xml"),
+            ("1", "100", "zstd"),
+        ),
+        direction_rules=(("0", "incoming"), ("1", "outgoing")),
+        local_account_id="self",
+    ),
 )
 CONTACTS = ContactDirectory.build(
     (
         Contact("alice", "艾丽丝"),
         Contact("bob", "鲍勃"),
         Contact("room@chatroom", "项目群"),
+        Contact("self", "我"),
     ),
     (GroupMember("room@chatroom", "bob", "群内小鲍"),),
 )
@@ -45,10 +60,10 @@ def _make_shard(path: Path, tables: dict[str, list[tuple[object, ...]]]) -> None
             connection.execute(
                 f'CREATE TABLE "{table}" ('
                 "msg_id TEXT, talker TEXT, sender TEXT, create_time INTEGER, "
-                "type INTEGER, subtype INTEGER, body BLOB)"
+                "type INTEGER, subtype INTEGER, is_sender INTEGER, body BLOB)"
             )
             connection.executemany(
-                f'INSERT INTO "{table}" VALUES (?, ?, ?, ?, ?, ?, ?)', rows
+                f'INSERT INTO "{table}" VALUES (?, ?, ?, ?, ?, ?, ?, ?)', rows
             )
         connection.commit()
     finally:
@@ -59,10 +74,11 @@ def _row(
     message_id: str,
     conversation_id: str,
     sender_id: str,
-    timestamp: int,
+    timestamp: object,
     message_type: int,
     subtype: int,
     content: object,
+    direction: int = 0,
 ) -> tuple[object, ...]:
     return (
         message_id,
@@ -71,6 +87,7 @@ def _row(
         timestamp,
         message_type,
         subtype,
+        direction,
         content,
     )
 
@@ -355,4 +372,133 @@ def test_group_sender_prefix_is_removed_before_xml_decode(tmp_path: Path) -> Non
 
     assert [(record.sender_id, record.sender_name, record.content) for record in records] == [
         ("bob", "群内小鲍", " 群 XML ")
+    ]
+
+
+def test_rejects_xml_entities_before_parsing_and_continues_same_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shard = tmp_path / "entity.db"
+    entity_xml = (
+        "  <!DoCtYpE msg ["
+        '<!ENTITY a "1234567890">'
+        '<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">'
+        '<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">'
+        "]><msg><text>&c;</text></msg>"
+    )
+    _make_shard(
+        shard,
+        {
+            "Msg_aa": [
+                _row("entity", "alice", "alice", 1, 1, 49, entity_xml),
+                _row(
+                    "entity-utf16",
+                    "alice",
+                    "alice",
+                    2,
+                    1,
+                    49,
+                    entity_xml.encode("utf-16"),
+                ),
+                _row("valid", "alice", "alice", 3, 1, 0, "after"),
+            ]
+        },
+    )
+    import wtx.messages as messages
+
+    original_parse = messages.ElementTree.fromstring
+    parsed_payloads: list[bytes] = []
+
+    def track_parse(payload: bytes):
+        parsed_payloads.append(payload)
+        return original_parse(payload)
+
+    monkeypatch.setattr(messages.ElementTree, "fromstring", track_parse)
+    result = iter_text_messages([shard], CONTACTS, ADAPTER)
+
+    assert [(record.message_id, record.content) for record in result.messages] == [
+        ("valid", "after")
+    ]
+    assert parsed_payloads == []
+    assert [(item.code, item.detail) for item in result.diagnostics] == [
+        ("ROW_INVALID", "INVALID_XML"),
+        ("ROW_INVALID", "INVALID_XML"),
+    ]
+
+
+def test_invalid_second_and_millisecond_timestamps_continue_same_shard(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "timestamps.db"
+    _make_shard(
+        shard,
+        {
+            "Msg_aa": [
+                _row(
+                    "bad-seconds",
+                    "alice",
+                    "alice",
+                    "-62135596801",
+                    1,
+                    0,
+                    "bad",
+                ),
+                _row(
+                    "bad-millis",
+                    "alice",
+                    "alice",
+                    "253402300800000",
+                    1,
+                    0,
+                    "bad",
+                ),
+                _row("valid", "alice", "alice", 1_700_000_000, 1, 0, "after"),
+            ]
+        },
+    )
+
+    result = iter_text_messages([shard], CONTACTS, ADAPTER)
+
+    assert [(record.message_id, record.content) for record in result.messages] == [
+        ("valid", "after")
+    ]
+    assert [(item.code, item.detail) for item in result.diagnostics] == [
+        ("ROW_INVALID", "INVALID_TIMESTAMP"),
+        ("ROW_INVALID", "INVALID_TIMESTAMP"),
+    ]
+
+
+def test_sender_requires_direction_evidence_and_outgoing_uses_local_account(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "senders.db"
+    _make_shard(
+        shard,
+        {
+            "Msg_aa": [
+                _row("direct-missing", "alice", "", 1, 1, 0, "missing"),
+                _row("group-missing", "room@chatroom", "", 2, 1, 0, "missing"),
+                _row(
+                    "outgoing",
+                    "alice",
+                    "",
+                    3,
+                    1,
+                    0,
+                    "sent",
+                    direction=1,
+                ),
+            ]
+        },
+    )
+
+    result = iter_text_messages([shard], CONTACTS, ADAPTER)
+
+    assert [
+        (record.message_id, record.sender_id, record.sender_name)
+        for record in result.messages
+    ] == [("outgoing", "self", "我")]
+    assert [(item.code, item.detail) for item in result.diagnostics] == [
+        ("ROW_INVALID", "MISSING_SENDER"),
+        ("ROW_INVALID", "MISSING_SENDER"),
     ]

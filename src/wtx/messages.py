@@ -33,6 +33,7 @@ MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
 SHANGHAI_TIMEZONE = timezone(timedelta(hours=8), "Asia/Shanghai")
 _MESSAGE_TABLE = re.compile(r"^Msg_[0-9A-Fa-f]+$")
 _GROUP_PREFIX = re.compile(r"^([^:\n]+):\n", re.DOTALL)
+_XML_DECLARATION = re.compile(br"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _LOGICAL_COLUMNS = (
     "message_id",
     "conversation_id",
@@ -40,12 +41,21 @@ _LOGICAL_COLUMNS = (
     "sent_at",
     "message_type",
     "message_subtype",
+    "direction",
     "content",
 )
 
 
 class FieldTooLargeError(ValueError):
     """A message field exceeded its fixed parser limit."""
+
+
+class MessageRowError(ValueError):
+    """A row is invalid, with a public fixed diagnostic token."""
+
+    def __init__(self, detail: str):
+        super().__init__(detail)
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -93,17 +103,20 @@ def _bounded_text(value: object) -> str:
 
 def _decompress_zstd(value: object) -> str:
     if not isinstance(value, (bytes, bytearray, memoryview)):
-        raise ValueError("zstd message content must be a blob")
+        raise MessageRowError("INVALID_COMPRESSED_TEXT")
     source = BytesIO(_bounded_bytes(value))
-    with zstandard.ZstdDecompressor().stream_reader(source) as reader:
-        decoded = bytearray()
-        while len(decoded) <= MAX_DECOMPRESSED_BYTES:
-            chunk = reader.read(
-                min(64 * 1024, MAX_DECOMPRESSED_BYTES + 1 - len(decoded))
-            )
-            if not chunk:
-                break
-            decoded.extend(chunk)
+    try:
+        with zstandard.ZstdDecompressor().stream_reader(source) as reader:
+            decoded = bytearray()
+            while len(decoded) <= MAX_DECOMPRESSED_BYTES:
+                chunk = reader.read(
+                    min(64 * 1024, MAX_DECOMPRESSED_BYTES + 1 - len(decoded))
+                )
+                if not chunk:
+                    break
+                decoded.extend(chunk)
+    except zstandard.ZstdError as error:
+        raise MessageRowError("INVALID_COMPRESSED_TEXT") from error
     if len(decoded) > MAX_DECOMPRESSED_BYTES:
         raise FieldTooLargeError("decompressed message field exceeds 16 MiB")
     return bytes(decoded).decode("utf-8", errors="replace")
@@ -111,10 +124,17 @@ def _decompress_zstd(value: object) -> str:
 
 def _xml_text(value: object) -> str:
     raw = _bounded_bytes(value)
-    root = ElementTree.fromstring(raw)
+    # Removing NULs also exposes UTF-16/32 declaration spellings to the ASCII
+    # guard before ElementTree sees them.
+    if _XML_DECLARATION.search(raw.replace(b"\x00", b"")):
+        raise MessageRowError("INVALID_XML")
+    try:
+        root = ElementTree.fromstring(raw)
+    except (ElementTree.ParseError, ValueError) as error:
+        raise MessageRowError("INVALID_XML") from error
     node = root if root.tag.casefold() == "text" else root.find(".//text")
     if node is None:
-        raise ValueError("XML text wrapper has no text element")
+        raise MessageRowError("INVALID_XML")
     parts: list[str] = []
     encoded_size = 0
     for part in node.itertext():
@@ -139,26 +159,29 @@ def _decode_content(value: object, mode: str) -> str:
 
 
 def _timestamp(value: object) -> datetime:
-    numeric = float(value)
-    if abs(numeric) >= 100_000_000_000:
-        numeric /= 1000
-    return datetime.fromtimestamp(numeric, SHANGHAI_TIMEZONE)
+    try:
+        numeric = float(value)
+        if abs(numeric) >= 100_000_000_000:
+            numeric /= 1000
+        return datetime.fromtimestamp(numeric, SHANGHAI_TIMEZONE)
+    except (OverflowError, OSError, TypeError, ValueError) as error:
+        raise MessageRowError("INVALID_TIMESTAMP") from error
 
 
 def _identifier(value: object, field: str) -> str:
     text = _bounded_text(value).strip()
     if not text:
-        raise ValueError(f"{field} must be non-empty")
+        raise MessageRowError("INVALID_IDENTIFIER")
     return text
 
 
-def _group_sender(content: str, sender_id: str) -> tuple[str, str]:
+def _group_sender_prefix(content: str) -> tuple[str | None, str]:
     match = _GROUP_PREFIX.match(content)
     if match is None:
-        return sender_id, content
+        return None, content
     prefixed_sender = match.group(1).strip()
-    if not prefixed_sender or (sender_id and prefixed_sender != sender_id):
-        return sender_id, content
+    if not prefixed_sender:
+        return None, content
     return prefixed_sender, content[match.end() :]
 
 
@@ -174,6 +197,7 @@ def _record(
         raw_sent_at,
         message_type,
         message_subtype,
+        direction,
         raw_content,
     ) = row
     mode = adapter.message_content_mode(message_type, message_subtype)
@@ -183,20 +207,24 @@ def _record(
         "" if raw_message_id is None else _bounded_text(raw_message_id).strip()
     )
     conversation_id = _identifier(raw_conversation_id, "conversation_id")
-    sender_id = "" if raw_sender_id is None else _bounded_text(raw_sender_id).strip()
+    stored_sender_id = (
+        "" if raw_sender_id is None else _bounded_text(raw_sender_id).strip()
+    )
     is_group = conversation_id.endswith("@chatroom")
+    prefixed_sender_id: str | None = None
     if is_group and mode in {"plain", "xml"}:
         prefixed_content = _bounded_text(raw_content).replace("\r\n", "\n")
-        sender_id, raw_content = _group_sender(prefixed_content, sender_id)
+        prefixed_sender_id, raw_content = _group_sender_prefix(prefixed_content)
     content = _decode_content(raw_content, mode)
     if is_group and mode == "zstd":
-        sender_id, content = _group_sender(content, sender_id)
+        prefixed_sender_id, content = _group_sender_prefix(content)
     if content == "":
         return None
-    if not sender_id:
-        # The concrete outgoing-row convention is deliberately deferred to the
-        # Task 16 profile.  This deterministic fallback preserves attribution.
-        sender_id = conversation_id
+    sender_id = adapter.message_sender_id(
+        stored_sender_id, prefixed_sender_id, direction
+    )
+    if sender_id is None:
+        raise MessageRowError("MISSING_SENDER")
     group_id = conversation_id if is_group else None
     return MessageRecord(
         conversation_id=conversation_id,
@@ -253,20 +281,27 @@ def _iter_shard(
                     for row in batch:
                         try:
                             record = _record(row, contacts, adapter)
-                        except FieldTooLargeError as error:
+                        except FieldTooLargeError:
                             diagnostics.append(
-                                ShardDiagnostic(path.name, "FIELD_TOO_LARGE", str(error))
+                                ShardDiagnostic(
+                                    path.name,
+                                    "FIELD_TOO_LARGE",
+                                    "FIELD_TOO_LARGE",
+                                )
                             )
                             continue
-                        except (
-                            ValueError,
-                            TypeError,
-                            OverflowError,
-                            ElementTree.ParseError,
-                            zstandard.ZstdError,
-                        ) as error:
+                        except MessageRowError as error:
                             diagnostics.append(
-                                ShardDiagnostic(path.name, "ROW_INVALID", str(error))
+                                ShardDiagnostic(
+                                    path.name, "ROW_INVALID", error.detail
+                                )
+                            )
+                            continue
+                        except (ValueError, TypeError, OverflowError):
+                            diagnostics.append(
+                                ShardDiagnostic(
+                                    path.name, "ROW_INVALID", "INVALID_ROW"
+                                )
                             )
                             continue
                         if record is None:
@@ -291,23 +326,29 @@ def iter_text_messages(
     def generate() -> Iterator[MessageRecord]:
         try:
             profile = adapter.table(DatabaseRole.MESSAGES)
-            if profile.logical_columns != _LOGICAL_COLUMNS or not adapter.message_rules:
+            if profile.logical_columns != _LOGICAL_COLUMNS or adapter.message is None:
                 raise AdapterProfileError(
                     "4.1.13.63 message type/column mapping awaits Task 16 verification"
                 )
-        except AdapterProfileError as error:
-            diagnostics.append(ShardDiagnostic("", "ADAPTER_UNVERIFIED", str(error)))
+        except AdapterProfileError:
+            diagnostics.append(
+                ShardDiagnostic("", "ADAPTER_UNVERIFIED", "MESSAGE_PROFILE_UNVERIFIED")
+            )
             return
         for path in paths:
             try:
                 yield from _iter_shard(path, contacts, profile, adapter, diagnostics)
-            except (sqlite3.DatabaseError, OSError) as error:
+            except (sqlite3.DatabaseError, OSError):
                 diagnostics.append(
-                    ShardDiagnostic(path.name, "SHARD_UNREADABLE", str(error))
+                    ShardDiagnostic(path.name, "SHARD_UNREADABLE", "DATABASE_ERROR")
                 )
-            except (AdapterProfileError, SchemaError) as error:
+            except (AdapterProfileError, SchemaError):
                 diagnostics.append(
-                    ShardDiagnostic(path.name, "SCHEMA_UNSUPPORTED", str(error))
+                    ShardDiagnostic(
+                        path.name,
+                        "SCHEMA_UNSUPPORTED",
+                        "REQUIRED_COLUMNS_MISSING",
+                    )
                 )
 
     return MessageParseResult(generate(), diagnostics)
