@@ -122,6 +122,12 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _fsync_file(path: Path) -> None:
+    # Windows' CRT rejects fsync on a read-only descriptor.
+    with path.open("r+b") as target:
+        os.fsync(target.fileno())
+
+
 def _fsync_directory(directory: Path) -> None:
     """Best effort directory sync; opening directories is unsupported on Windows."""
 
@@ -430,13 +436,20 @@ class MessagePipeline:
 
         cancelled = cancel_requested or (lambda: False)
         connection: sqlite3.Connection | None = None
+        temporary_index: Path | None = None
         committed_batches = 0
         processed_in_batch = 0
         try:
-            connection = sqlite3.connect(self.index_path, isolation_level=None)
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{self.index_path.name}.",
+                suffix=".tmp",
+                dir=self.root,
+            )
+            os.close(descriptor)
+            temporary_index = Path(temporary_name)
+            connection = sqlite3.connect(temporary_index, isolation_level=None)
             connection.execute("PRAGMA journal_mode=DELETE")
             connection.execute("PRAGMA synchronous=FULL")
-            connection.executescript("DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS metadata;")
             connection.executescript(_CREATE_SCHEMA)
             connection.executemany(
                 "INSERT INTO metadata(key, value) VALUES (?, ?)",
@@ -483,8 +496,25 @@ class MessagePipeline:
             count = int(connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
             connection.close()
             connection = None
-            index_hash = _sha256_file(self.index_path)
+            _fsync_file(temporary_index)
+            index_hash = _sha256_file(temporary_index)
             checkpoint = _Checkpoint(PipelinePhase.PARSED, index_hash, count)
+            checked = _validate_index(
+                temporary_index,
+                self.input_identity.digest(),
+                index_hash,
+                count,
+            )
+            checked.close()
+
+            # A checkpoint and SQLite file cannot be replaced as one filesystem
+            # transaction.  Detach any old index identity first, so interruption
+            # before the final checkpoint always leaves a restartable DECODED job.
+            if self._checkpoint.index_sha256 is not None:
+                self._write_checkpoint(_Checkpoint(PipelinePhase.DECODED))
+            os.replace(temporary_index, self.index_path)
+            temporary_index = None
+            _fsync_directory(self.root)
             self._write_checkpoint(checkpoint)
             verified = self._validated_connection(checkpoint)
             return NormalizedIndex(self.index_path, verified, committed_batches)
@@ -492,18 +522,10 @@ class MessagePipeline:
             if connection is not None:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
-                count = int(
-                    connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                )
                 connection.close()
                 connection = None
-                self._write_checkpoint(
-                    _Checkpoint(
-                        PipelinePhase.DECODED,
-                        _sha256_file(self.index_path),
-                        count,
-                    )
-                )
+            self._remove_temporary_index(temporary_index)
+            temporary_index = None
             self._remove_owned(owned)
             raise
         except BaseException:
@@ -511,8 +533,18 @@ class MessagePipeline:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 connection.close()
+            self._remove_temporary_index(temporary_index)
             self._remove_owned(owned)
             raise
+
+    def _remove_temporary_index(self, path: Path | None) -> None:
+        if path is None:
+            return
+        for owned_path in (path, Path(str(path) + "-journal")):
+            try:
+                owned_path.unlink()
+            except FileNotFoundError:
+                pass
 
     def _remove_owned(self, paths: Sequence[Path]) -> None:
         for path in paths:

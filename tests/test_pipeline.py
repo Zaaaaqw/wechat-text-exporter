@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -240,11 +241,9 @@ def test_cancel_rolls_back_current_batch_keeps_restartable_state_and_cleans_owne
     assert outside.read_text("utf-8") == "outside"
     checkpoint = json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))
     assert checkpoint["phase"] == "DECODED"
-    assert checkpoint["index_record_count"] == 5_000
-    connection = sqlite3.connect(tmp_path / "normalized.sqlite3")
-    assert connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5_000
-    assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    connection.close()
+    assert "index_sha256" not in checkpoint
+    assert not (tmp_path / "normalized.sqlite3").exists()
+    assert not list(tmp_path.glob(".normalized.sqlite3.*.tmp*"))
 
 
 def test_rejects_paths_outside_working_root_and_closes_connections(tmp_path: Path) -> None:
@@ -280,6 +279,93 @@ def test_initial_cancel_checks_before_consuming_and_accepts_relative_owned_path(
         )
     assert consumed is False
     assert not (tmp_path / "owned.partial").exists()
+
+
+def test_cancel_then_parser_error_then_third_attempt_succeeds(tmp_path: Path) -> None:
+    first = prepared_pipeline(tmp_path)
+    checks = 0
+
+    def cancelled() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks > 5_002
+
+    with pytest.raises(PipelineCancelled):
+        first.normalize(
+            (record(str(i)) for i in range(6_000)), cancel_requested=cancelled
+        )
+    assert not list(tmp_path.glob(".normalized.sqlite3.*.tmp*"))
+
+    second = MessagePipeline(tmp_path, identity())
+
+    def broken_parser():
+        yield record("one")
+        raise RuntimeError("synthetic parser error")
+
+    with pytest.raises(RuntimeError, match="synthetic parser error"):
+        second.normalize(broken_parser())
+    assert not list(tmp_path.glob(".normalized.sqlite3.*.tmp*"))
+
+    third = MessagePipeline(tmp_path, identity())
+    index = third.normalize(iter([record("final")]))
+    assert [item.message_id for item in index.iter_messages()] == ["final"]
+    index.close()
+
+
+def test_failed_rebuild_preserves_old_published_index_and_checkpoint(
+    tmp_path: Path,
+) -> None:
+    first = prepared_pipeline(tmp_path)
+    old = first.normalize(iter([record("old")]))
+    old.close()
+    checkpoint_path = tmp_path / "checkpoint.json"
+    checkpoint = json.loads(checkpoint_path.read_text("utf-8"))
+    checkpoint["phase"] = "DECODED"
+    checkpoint_path.write_text(json.dumps(checkpoint), "utf-8")
+    old_hash = hashlib.sha256((tmp_path / "normalized.sqlite3").read_bytes()).hexdigest()
+
+    retry = MessagePipeline(tmp_path, identity())
+
+    def broken():
+        yield record("replacement")
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        retry.normalize(broken())
+    assert hashlib.sha256(
+        (tmp_path / "normalized.sqlite3").read_bytes()
+    ).hexdigest() == old_hash
+    assert json.loads(checkpoint_path.read_text("utf-8"))["index_sha256"] == old_hash
+    assert not list(tmp_path.glob(".normalized.sqlite3.*.tmp*"))
+    MessagePipeline(tmp_path, identity())
+
+
+def test_interruption_after_index_replace_leaves_restartable_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    real_replace = os.replace
+
+    def replace_then_interrupt(source: object, destination: object) -> None:
+        real_replace(source, destination)
+        if Path(destination) == tmp_path / "normalized.sqlite3":
+            raise KeyboardInterrupt("synthetic hard interruption")
+
+    monkeypatch.setattr(os, "replace", replace_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="synthetic hard interruption"):
+        pipeline.normalize(iter([record("interrupted")]))
+    assert json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))[
+        "phase"
+    ] == "DECODED"
+    assert not list(tmp_path.glob(".normalized.sqlite3.*.tmp*"))
+
+    monkeypatch.undo()
+    resumed = MessagePipeline(tmp_path, identity())
+    replacement = resumed.normalize(iter([record("replacement")]))
+    assert [item.message_id for item in replacement.iter_messages()] == [
+        "replacement"
+    ]
+    replacement.close()
 
 
 def test_checkpoint_records_schema_and_content_hash(tmp_path: Path) -> None:
