@@ -251,6 +251,65 @@ def test_process_starting_during_copy_prevents_complete_transition(tmp_path):
     assert not (destination / MANIFEST_NAME).exists()
 
 
+def test_first_source_mutated_after_second_copy_never_publishes_complete(tmp_path, monkeypatch):
+    source = tmp_path / "db_storage"
+    source.mkdir()
+    first = source / "a.db"
+    second = source / "b.db"
+    first.write_bytes(b"first version")
+    second.write_bytes(b"second database")
+    destination = tmp_path / "snapshot"
+    original = SnapshotService._copy_and_hash
+
+    def mutate_first_after_second(self, source_path, target_path, cancel):
+        digest = original(self, source_path, target_path, cancel)
+        if source_path == second:
+            first.write_bytes(b"changed after its copy")
+        return digest
+
+    monkeypatch.setattr(
+        SnapshotService, "_copy_and_hash", mutate_first_after_second
+    )
+
+    with pytest.raises(SnapshotError) as raised:
+        _service().create(_discovery(source), destination, Event())
+
+    assert raised.value.code == "SOURCE_CHANGED"
+    assert (destination / INCOMPLETE_NAME).is_file()
+    assert not (destination / MANIFEST_NAME).exists()
+
+
+def test_cancellation_during_final_source_rehash_keeps_snapshot_incomplete(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "db_storage"
+    source.mkdir()
+    (source / "a.db").write_bytes(b"first database")
+    (source / "b.db").write_bytes(b"second database")
+    destination = tmp_path / "snapshot"
+    cancel = Event()
+    calls = 0
+    original = snapshot_module._sha256_file
+
+    def cancel_after_first_final_hash(path, event=None):
+        nonlocal calls
+        result = original(path, event)
+        calls += 1
+        if calls == 5:
+            cancel.set()
+        return result
+
+    monkeypatch.setattr(snapshot_module, "_sha256_file", cancel_after_first_final_hash)
+
+    with pytest.raises(SnapshotError) as raised:
+        _service().create(_discovery(source), destination, cancel)
+
+    assert raised.value.code == "CANCELLED"
+    assert calls == 5
+    assert (destination / INCOMPLETE_NAME).is_file()
+    assert not (destination / MANIFEST_NAME).exists()
+
+
 def test_pre_cancelled_request_does_not_create_destination(tmp_path):
     source = tmp_path / "db_storage"
     _database_tree(source)

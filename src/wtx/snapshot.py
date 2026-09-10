@@ -161,10 +161,8 @@ class SnapshotService:
             )
 
         self._check_cancelled(cancel)
-        if sources != self.enumerate_files(source_root):
-            raise SnapshotError("SOURCE_CHANGED", str(source_root))
         self._ensure_wechat_exited()
-        self._check_cancelled(cancel)
+        self._verify_sources_unchanged(source_root, sources, hashes, cancel)
         complete = {
             "state": "complete",
             "source": str(source_root),
@@ -227,6 +225,26 @@ class SnapshotService:
             raise SnapshotError("PROCESS_CHECK_FAILED", str(error)) from error
         if running & _TARGET_PROCESS_NAMES:
             raise SnapshotError("WECHAT_RUNNING")
+
+    def _verify_sources_unchanged(
+        self,
+        source_root: Path,
+        sources: Sequence[Path],
+        copy_hashes: Mapping[str, str],
+        cancel: Event,
+    ) -> None:
+        self._check_cancelled(cancel)
+        if tuple(sources) != self.enumerate_files(source_root):
+            raise SnapshotError("SOURCE_CHANGED", str(source_root))
+        for source_path in sources:
+            self._check_cancelled(cancel)
+            relative = source_path.relative_to(source_root).as_posix()
+            if _sha256_file(source_path, cancel) != copy_hashes[relative]:
+                raise SnapshotError("SOURCE_CHANGED", str(source_path))
+            self._check_cancelled(cancel)
+        if tuple(sources) != self.enumerate_files(source_root):
+            raise SnapshotError("SOURCE_CHANGED", str(source_root))
+        self._check_cancelled(cancel)
 
     def _load_valid_snapshot(
         self, destination: Path, source: Path, cancel: Event
