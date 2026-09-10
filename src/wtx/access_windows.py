@@ -101,6 +101,7 @@ class WindowsReadableProcess:
     def readable_regions(self):
         address = 0
         maximum = ctypes.c_size_t(-1).value
+        queried_any_region = False
         while address < maximum:
             information = MEMORY_BASIC_INFORMATION()
             queried = self._kernel32.VirtualQueryEx(
@@ -111,9 +112,10 @@ class WindowsReadableProcess:
             )
             if not queried:
                 error_code = int(self._kernel32.GetLastError())
-                if error_code == ERROR_INVALID_PARAMETER:
+                if error_code == ERROR_INVALID_PARAMETER and queried_any_region:
                     break
                 raise Win32ProcessError("VirtualQueryEx", error_code)
+            queried_any_region = True
             base = int(information.BaseAddress or address)
             size = int(information.RegionSize)
             if size <= 0:

@@ -775,6 +775,31 @@ def test_virtual_query_error_preserves_typed_win32_failure():
     process.close()
 
 
+def test_first_virtual_query_invalid_parameter_is_not_normal_exhaustion(tmp_path):
+    api = FakeAccessKernel32(last_error=87)
+    source = access_windows.WindowsReadableRegionSource(api)
+
+    material = _provider(source).collect(_discovery(tmp_path), Event())
+
+    assert material.outcome is AccessOutcome.PROCESS_INVALID
+    assert material.recoverable is True
+    assert [item.code for item in material.diagnostics] == ["PROCESS_INVALID"]
+
+
+def test_virtual_query_invalid_parameter_after_success_is_normal_exhaustion():
+    page = 0x1000
+    api = FakeAccessKernel32(
+        {0: (access_windows.MEM_COMMIT, access_windows.PAGE_READONLY, page)},
+        last_error=87,
+    )
+    process = access_windows.WindowsReadableRegionSource(api).open_process(
+        41363, ALLOWED_PROCESS_ACCESS
+    )
+
+    assert tuple(process.readable_regions()) == (ReadableRegion(0, page),)
+    process.close()
+
+
 def test_windows_reader_yields_only_committed_readable_regions():
     page = 0x1000
     regions = {
