@@ -583,6 +583,37 @@ def test_crypto_value_error_is_normalized_and_cleans_temp(
 
 
 @pytest.mark.parametrize(
+    ("failing_name", "expected"),
+    [("snapshot.db", "SOURCE_NOT_FOUND"), ("decoded.db", "INVALID_TARGET")],
+)
+def test_source_and_target_resolution_failures_are_classified_separately(
+    tmp_path: Path, monkeypatch, failing_name: str, expected: str
+) -> None:
+    source, keys = create_encrypted_fixture(tmp_path)
+    target = tmp_path / "decoded.db"
+    original_resolve = Path.resolve
+
+    def selective_failure(self, *args, **kwargs):
+        if self.name == failing_name:
+            raise OSError("path detail")
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", selective_failure)
+    with pytest.raises(DecodeError) as caught:
+        decode_database(
+            source,
+            target,
+            keys[source.name],
+            Wechat411363Adapter.parameters,
+            Event(),
+        )
+
+    assert caught.value.code == expected
+    assert "path detail" not in str(caught.value)
+    assert not tuple(tmp_path.glob(".*.decoding"))
+
+
+@pytest.mark.parametrize(
     "changes",
     [
         {"key_size": 15},

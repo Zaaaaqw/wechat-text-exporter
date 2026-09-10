@@ -399,11 +399,14 @@ def _integrity_ok(path: Path, cancel: Event) -> bool:
 def _validated_paths(source: Path, target: Path) -> tuple[Path, Path]:
     try:
         source_path = source.resolve(strict=True)
-        target_path = target.resolve(strict=False)
     except (OSError, RuntimeError) as error:
         raise DecodeError("SOURCE_NOT_FOUND") from error
     if not source_path.is_file():
         raise DecodeError("SOURCE_NOT_FOUND")
+    try:
+        target_path = target.resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        raise DecodeError("INVALID_TARGET") from error
     snapshot_root = source_path.parent
     try:
         target_path.relative_to(snapshot_root)
