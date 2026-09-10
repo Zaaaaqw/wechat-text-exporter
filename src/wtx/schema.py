@@ -133,7 +133,9 @@ def _database_uri(path: Path) -> str:
 def open_readonly_database(path: Path) -> sqlite3.Connection:
     """Open an existing decoded snapshot without WAL processing or write access."""
 
-    return sqlite3.connect(_database_uri(Path(path)), uri=True)
+    connection = sqlite3.connect(_database_uri(Path(path)), uri=True)
+    connection.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
+    return connection
 
 
 def probe_tables(connection: sqlite3.Connection) -> Tuple[TableShape, ...]:

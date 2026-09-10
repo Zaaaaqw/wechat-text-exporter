@@ -115,3 +115,15 @@ def test_adapter_requires_explicit_unverified_411363_column_profile() -> None:
 def test_adapter_version_is_fixed_to_exact_supported_release() -> None:
     with pytest.raises(TypeError):
         Wechat411363Adapter((), version="4.1.12.55")  # type: ignore[call-arg]
+
+
+def test_readonly_connection_replaces_invalid_utf8_text(tmp_path: Path) -> None:
+    database = tmp_path / "invalid-text.db"
+    connection = sqlite3.connect(database)
+    connection.execute("CREATE TABLE sample (value TEXT)")
+    connection.execute("INSERT INTO sample VALUES (CAST(X'80' AS TEXT))")
+    connection.commit()
+    connection.close()
+
+    with open_readonly_database(database) as readonly:
+        assert readonly.execute("SELECT value FROM sample").fetchone()[0] == "\ufffd"

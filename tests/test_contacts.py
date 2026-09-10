@@ -1,10 +1,18 @@
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 import sqlite3
+from types import MappingProxyType
 
 import pytest
 
-from wtx.contacts import Contact, ContactDirectory, GroupMember, load_contact_directory
+from wtx.contacts import (
+    MAX_TEXT_BYTES,
+    Contact,
+    ContactDirectory,
+    GroupMember,
+    OversizedFieldError,
+    load_contact_directory,
+)
 from wtx.schema import DatabaseRole, TableAdapter, Wechat411363Adapter
 
 
@@ -81,6 +89,10 @@ def test_contact_records_are_immutable_and_display_priority() -> None:
     assert Contact("id", alias="Alias").display_name == "Alias"
     assert Contact("id", nickname=" ", remark="", alias="").display_name == "id"
     assert Contact("id", deleted="0").deleted is False  # type: ignore[arg-type]
+    for value in (b"0", bytearray(b"00"), memoryview(b"-0"), "false", "off"):
+        assert Contact("id", deleted=value).deleted is False  # type: ignore[arg-type]
+    for value in (b"2", bytearray(b"-3"), memoryview(b"true"), "unknown"):
+        assert Contact("id", deleted=value).deleted is True  # type: ignore[arg-type]
     with pytest.raises(FrozenInstanceError):
         contact.nickname = "changed"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
@@ -148,6 +160,101 @@ def test_group_member_deduplication_is_order_independent() -> None:
 
     assert first == second
     assert first.display_name("known", "g@chatroom") == "Alpha"
+
+
+def test_directory_uses_read_only_indexes_without_scanning_public_tuples() -> None:
+    directory = ContactDirectory.build(
+        (Contact(f"user-{index}", nickname=f"User {index}") for index in range(5000)),
+        (
+            GroupMember("g@chatroom", f"user-{index}", f"Member {index}")
+            for index in range(5000)
+        ),
+    )
+
+    assert isinstance(directory._contact_index, MappingProxyType)
+    assert isinstance(directory._group_member_index, MappingProxyType)
+    with pytest.raises(TypeError):
+        directory._contact_index["extra"] = Contact("extra")  # type: ignore[index]
+
+    class ExplodingTuple(tuple):
+        def __iter__(self):
+            raise AssertionError("lookup scanned the public tuple")
+
+    object.__setattr__(directory, "contacts", ExplodingTuple(directory.contacts))
+    object.__setattr__(
+        directory, "group_members", ExplodingTuple(directory.group_members)
+    )
+    assert directory.contact("user-4999").display_name == "User 4999"
+    assert directory.display_name("user-4999", "g@chatroom") == "Member 4999"
+
+
+def test_oversized_contact_field_fails_with_stable_error(tmp_path: Path) -> None:
+    database = tmp_path / "oversized.db"
+    connection = sqlite3.connect(database)
+    connection.execute(
+        "CREATE TABLE people ("
+        "user_id TEXT, nick BLOB, note TEXT, handle TEXT, is_deleted INTEGER)"
+    )
+    connection.execute(
+        "INSERT INTO people VALUES (?, ?, ?, ?, ?)",
+        ("oversized", b"x" * (MAX_TEXT_BYTES + 1), "", "", 0),
+    )
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(OversizedFieldError, match="nickname exceeds 16 MiB"):
+        load_contact_directory({DatabaseRole.CONTACTS: database}, ADAPTER)
+
+
+def test_contact_rows_are_fetched_in_bounded_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "batched.db"
+    _fixture_database(database)
+    original_connect = sqlite3.connect
+    fetch_sizes: list[int] = []
+
+    class CursorProxy:
+        def __init__(self, cursor):
+            self._cursor = cursor
+
+        def fetchmany(self, size):
+            fetch_sizes.append(size)
+            return self._cursor.fetchmany(size)
+
+        def __getattr__(self, name):
+            if name == "fetchall":
+                raise AssertionError("application rows must not use fetchall")
+            return getattr(self._cursor, name)
+
+    class ConnectionProxy:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def execute(self, sql):
+            cursor = self._connection.execute(sql)
+            if sql.startswith("SELECT ") and "sqlite_master" not in sql:
+                return CursorProxy(cursor)
+            return cursor
+
+        def close(self):
+            self._connection.close()
+
+    def tracked_connect(*args, **kwargs):
+        return ConnectionProxy(original_connect(*args, **kwargs))
+
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+    directory = load_contact_directory(
+        {
+            DatabaseRole.CONTACTS: database,
+            DatabaseRole.GROUP_MEMBERS: database,
+        },
+        ADAPTER,
+    )
+
+    assert directory.contacts
+    assert directory.group_members
+    assert fetch_sizes and set(fetch_sizes) == {1000}
 
 
 def test_rejects_empty_stable_identifiers() -> None:
