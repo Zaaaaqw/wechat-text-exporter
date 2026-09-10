@@ -43,9 +43,9 @@ def make_account(root: Path, account_id: str = "wxid_current") -> Path:
     return account
 
 
-def supported_process(account_id=None):
+def supported_process(account_id=None, pid=41363):
     return ProcessInfo(
-        pid=41363,
+        pid=pid,
         executable=Path(r"C:\Program Files\Tencent\Weixin.exe"),
         version=SUPPORTED_WECHAT_VERSION,
         account_id=account_id,
@@ -153,6 +153,62 @@ def test_known_account_identifier_skips_a_single_mismatched_candidate(tmp_path):
 
     assert result.account_id == "wxid_current"
     assert result.account_root == current.resolve()
+
+
+def test_supported_process_with_account_hint_beats_first_unhinted_process(tmp_path):
+    accounts = tmp_path / "xwechat_files"
+    make_account(accounts, "a_stale")
+    current = make_account(accounts, "z_current")
+
+    result = discover_current_account(
+        FakeProcessSource(
+            supported_process(account_id=None, pid=100),
+            supported_process(account_id="z_current", pid=200),
+        ),
+        FakePathSource(accounts),
+        FakePathSource(),
+        default_roots=(),
+    )
+
+    assert result.pid == 200
+    assert result.account_id == "z_current"
+    assert result.account_root == current.resolve()
+
+
+def test_disagreeing_supported_process_hints_are_ambiguous_before_path_scan():
+    configs = FakePathSource()
+    registry = FakePathSource()
+
+    with pytest.raises(DiscoveryError) as raised:
+        discover_current_account(
+            FakeProcessSource(
+                supported_process(account_id="wxid_first", pid=100),
+                supported_process(account_id="wxid_second", pid=200),
+            ),
+            configs,
+            registry,
+            default_roots=(),
+        )
+
+    assert raised.value.code == "AMBIGUOUS_ACCOUNT"
+    assert configs.calls == 0
+    assert registry.calls == 0
+
+
+def test_unhinted_supported_processes_use_stable_pid_order(tmp_path):
+    account = make_account(tmp_path)
+
+    result = discover_current_account(
+        FakeProcessSource(
+            supported_process(pid=200),
+            supported_process(pid=100),
+        ),
+        FakePathSource(account),
+        FakePathSource(),
+        default_roots=(),
+    )
+
+    assert result.pid == 100
 
 
 def test_manual_path_uses_the_same_structure_validation(tmp_path):

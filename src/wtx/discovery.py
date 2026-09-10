@@ -108,13 +108,38 @@ def discover_current_account(
     if not running:
         raise DiscoveryError("PROCESS_NOT_FOUND")
 
-    process = next(
-        (item for item in running if item.version == SUPPORTED_WECHAT_VERSION),
-        None,
+    supported = tuple(
+        sorted(
+            (
+                item
+                for item in running
+                if item.version == SUPPORTED_WECHAT_VERSION
+            ),
+            key=lambda item: (
+                item.pid,
+                os.path.normcase(os.path.abspath(str(item.executable))),
+            ),
+        )
     )
-    if process is None:
+    if not supported:
         versions = ", ".join(sorted({item.version for item in running}))
         raise DiscoveryError("UNSUPPORTED_VERSION", versions)
+
+    hinted = []
+    for item in supported:
+        account_id = (
+            _normalize_account_id(item.account_id)
+            if item.account_id is not None
+            else None
+        )
+        if account_id is not None:
+            hinted.append((item, account_id))
+    if len({account_id.casefold() for _, account_id in hinted}) > 1:
+        raise DiscoveryError("AMBIGUOUS_ACCOUNT")
+    if hinted:
+        process, account_id = hinted[0]
+    else:
+        process, account_id = supported[0], None
 
     # Sources are deliberately evaluated lazily to preserve precedence and to
     # prevent any configuration/content traversal for an unsupported version.
@@ -129,7 +154,7 @@ def discover_current_account(
     )
     for load_candidates in source_groups:
         account_root = _first_valid_account(
-            load_candidates(), process.account_id
+            load_candidates(), account_id
         )
         if account_root is not None:
             return _result_for(process, account_root)
