@@ -15,7 +15,10 @@ ACCESS_ADAPTER_VERSION = "wechat-4.1.13.63-v1"
 class AccessOutcome(str, Enum):
     READY = "ready"
     CANCELLED = "cancelled"
+    PROCESS_ACCESS_DENIED = "process_access_denied"
     PROCESS_DISAPPEARED = "process_disappeared"
+    PROCESS_INVALID = "process_invalid"
+    PROCESS_QUERY_FAILED = "process_query_failed"
     SCAN_LIMIT_REACHED = "scan_limit_reached"
 
 

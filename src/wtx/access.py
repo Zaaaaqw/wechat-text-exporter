@@ -17,6 +17,7 @@ from .access_model import (
     ReadableRegion,
     ReadableRegionSource,
 )
+from .access_errors import Win32ProcessError, classify_win32_error
 from .access_records import (
     CONFIG_CIPHER_MAGIC,
     CandidateCollection,
@@ -31,8 +32,9 @@ PROCESS_TERMINATE = 0x0001
 PROCESS_VM_OPERATION = 0x0008
 PROCESS_VM_READ = 0x0010
 PROCESS_VM_WRITE = 0x0020
+PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-ALLOWED_PROCESS_ACCESS = PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION
+ALLOWED_PROCESS_ACCESS = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION
 DEFAULT_CHUNK_SIZE = 256 * 1024
 DEFAULT_MAX_SCAN_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_ELAPSED_SECONDS = 10.0
@@ -46,7 +48,7 @@ class UnsupportedVersionError(RuntimeError):
         super().__init__(self.code)
 
 
-PageVerifier = Callable[[bytes, bytes], bool]
+PageVerifier = Callable[[bytes, bytearray], bool]
 
 
 def provider_for(
@@ -100,104 +102,132 @@ class Wechat411363AccessProvider:
             return _interrupted(AccessOutcome.CANCELLED, "COLLECTION_CANCELLED")
         try:
             process = self._source.open_process(discovery.pid, ALLOWED_PROCESS_ACCESS)
+        except Win32ProcessError as error:
+            return _win32_failure(error)
         except OSError:
             return _process_disappeared()
+        try:
+            return self._collect_process(discovery, cancel, process)
+        finally:
+            process.close()
 
+    def _collect_process(
+        self,
+        discovery: DiscoveryResult,
+        cancel: Event,
+        process: ReadableProcess,
+    ) -> AccessMaterial:
         accepted: Dict[str, SecretBytes] = {}
         fingerprints: Dict[str, bytes] = {}
         diagnostics = []
-        scanner = _CipherRecordScanner()
         candidates = CandidateCollection(discovery.account_root, _zeroize)
+        scanner = _CipherRecordScanner()
         scanned_bytes = 0
-        started = self._clock()
         try:
-            for region in process.readable_regions():
-                offset = 0
-                while offset < region.size:
-                    interruption = self._interruption(
-                        process,
-                        cancel,
-                        started,
-                        scanned_bytes,
-                    )
-                    if interruption is not None:
-                        _clear_secrets(accepted)
-                        return interruption
-
-                    requested = min(
-                        self._chunk_size,
-                        region.size - offset,
-                        self._max_scan_bytes - scanned_bytes,
-                    )
-                    if requested <= 0:
-                        _clear_secrets(accepted)
-                        return _interrupted(
-                            AccessOutcome.SCAN_LIMIT_REACHED,
-                            "SCAN_BYTE_LIMIT_REACHED",
+            started = self._clock()
+            try:
+                for region in process.readable_regions():
+                    offset = 0
+                    while offset < region.size:
+                        interruption = self._interruption(
+                            process,
+                            cancel,
+                            started,
+                            scanned_bytes,
                         )
-                    try:
-                        payload = process.read(region.address + offset, requested)
-                    except OSError as error:
-                        lost = isinstance(error, ProcessLookupError)
-                        if lost or not _is_alive(process):
+                        if interruption is not None:
+                            _clear_secrets(accepted)
+                            return interruption
+                        requested = min(
+                            self._chunk_size,
+                            region.size - offset,
+                            self._max_scan_bytes - scanned_bytes,
+                        )
+                        if requested <= 0:
+                            _clear_secrets(accepted)
+                            return _interrupted(
+                                AccessOutcome.SCAN_LIMIT_REACHED,
+                                "SCAN_BYTE_LIMIT_REACHED",
+                            )
+                        try:
+                            payload = process.read(region.address + offset, requested)
+                        except Win32ProcessError as error:
+                            _clear_secrets(accepted)
+                            return _win32_failure(error)
+                        except ProcessLookupError:
                             _clear_secrets(accepted)
                             return _process_disappeared()
-                        diagnostics.append(AccessDiagnostic("REGION_READ_FAILED"))
-                        break
-                    if not payload:
-                        break
-                    if len(payload) > requested:
-                        payload = payload[:requested]
-                    offset += len(payload)
-                    scanned_bytes += len(payload)
-                    batch = list(scanner.feed(payload))
-                    try:
-                        for index, (raw_path, candidate) in enumerate(batch):
+                        except OSError:
                             interruption = self._runtime_interruption(
                                 process, cancel, started
                             )
                             if interruption is not None:
                                 _clear_secrets(accepted)
                                 return interruption
-                            candidates.add(raw_path, candidate)
-                            batch[index] = (raw_path, None)
-                    finally:
-                        for _raw_path, pending in batch:
-                            if pending is not None:
-                                _zeroize(pending)
-                scanner.region_boundary()
-        except ProcessLookupError:
-            _clear_secrets(accepted)
-            return _process_disappeared()
-        else:
-            interruption = self._runtime_interruption(process, cancel, started)
-            if interruption is not None:
+                            diagnostics.append(AccessDiagnostic("REGION_READ_FAILED"))
+                            break
+                        if not payload:
+                            break
+                        if len(payload) > requested:
+                            payload = payload[:requested]
+                        offset += len(payload)
+                        scanned_bytes += len(payload)
+                        batch = list(scanner.feed(payload))
+                        try:
+                            for index, (raw_path, candidate) in enumerate(batch):
+                                interruption = self._runtime_interruption(
+                                    process, cancel, started
+                                )
+                                if interruption is not None:
+                                    _clear_secrets(accepted)
+                                    return interruption
+                                candidates.add(raw_path, candidate)
+                                batch[index] = (raw_path, None)
+                        finally:
+                            for _raw_path, pending in batch:
+                                if pending is not None:
+                                    _zeroize(pending)
+                    scanner.region_boundary()
+            except Win32ProcessError as error:
                 _clear_secrets(accepted)
-                return interruption
-            diagnostics.extend(candidates.diagnostics())
-            interruption = self._verify_candidates(
-                candidates,
-                process,
-                cancel,
-                started,
+                return _win32_failure(error)
+            except ProcessLookupError:
+                _clear_secrets(accepted)
+                return _process_disappeared()
+            except OSError:
+                _clear_secrets(accepted)
+                return _interrupted(
+                    AccessOutcome.PROCESS_QUERY_FAILED,
+                    "PROCESS_QUERY_FAILED",
+                )
+            else:
+                interruption = self._runtime_interruption(process, cancel, started)
+                if interruption is not None:
+                    _clear_secrets(accepted)
+                    return interruption
+                diagnostics.extend(candidates.diagnostics())
+                interruption = self._verify_candidates(
+                    candidates,
+                    process,
+                    cancel,
+                    started,
+                    accepted,
+                    fingerprints,
+                    diagnostics,
+                )
+                if interruption is not None:
+                    _clear_secrets(accepted)
+                    return interruption
+
+            ordered_diagnostics = _ordered_diagnostics(diagnostics)
+            return AccessMaterial(
                 accepted,
-                fingerprints,
-                diagnostics,
+                diagnostics=ordered_diagnostics,
+                fingerprint=_material_fingerprint(fingerprints),
             )
-            if interruption is not None:
-                _clear_secrets(accepted)
-                return interruption
         finally:
             scanner.clear()
             candidates.clear()
-            process.close()
-
-        ordered_diagnostics = _ordered_diagnostics(diagnostics)
-        return AccessMaterial(
-            accepted,
-            diagnostics=ordered_diagnostics,
-            fingerprint=_material_fingerprint(fingerprints),
-        )
 
     def _interruption(
         self,
@@ -224,7 +254,13 @@ class Wechat411363AccessProvider:
     ) -> Optional[AccessMaterial]:
         if cancel.is_set():
             return _interrupted(AccessOutcome.CANCELLED, "COLLECTION_CANCELLED")
-        if not _is_alive(process):
+        try:
+            alive = process.is_alive()
+        except Win32ProcessError as error:
+            return _win32_failure(error)
+        except OSError:
+            return _process_disappeared()
+        if not alive:
             return _process_disappeared()
         if self._clock() - started >= self._max_elapsed_seconds:
             return _interrupted(
@@ -270,13 +306,10 @@ class Wechat411363AccessProvider:
                     )
                     if interruption is not None:
                         return interruption
-                    candidate_copy = bytes(candidate)
                     try:
-                        verified = self._verify_page(page, candidate_copy)
+                        verified = self._verify_page(page, candidate)
                     except Exception:
                         verified = False
-                    finally:
-                        del candidate_copy
                     interruption = self._runtime_interruption(
                         process, cancel, started
                     )
@@ -295,7 +328,7 @@ class Wechat411363AccessProvider:
                         )
                 if len(verified_candidates) == 1:
                     candidate = verified_candidates[0]
-                    accepted[group.relative_path] = SecretBytes(bytes(candidate))
+                    accepted[group.relative_path] = SecretBytes(memoryview(candidate))
                     fingerprints[group.relative_path] = hashlib.sha256(
                         candidate
                     ).digest()
@@ -336,17 +369,15 @@ def _process_disappeared() -> AccessMaterial:
     return _interrupted(AccessOutcome.PROCESS_DISAPPEARED, "PROCESS_DISAPPEARED")
 
 
+def _win32_failure(error: Win32ProcessError) -> AccessMaterial:
+    outcome, code = classify_win32_error(error)
+    return _interrupted(outcome, code)
+
+
 def _clear_secrets(secrets: Dict[str, SecretBytes]) -> None:
     for secret in secrets.values():
         secret.clear()
     secrets.clear()
-
-
-def _is_alive(process: ReadableProcess) -> bool:
-    try:
-        return process.is_alive()
-    except OSError:
-        return False
 
 
 def _zeroize(value: bytearray) -> None:
@@ -354,7 +385,7 @@ def _zeroize(value: bytearray) -> None:
         value[index] = 0
 
 
-def _sqlcipher_first_page_verifier(page: bytes, secret: bytes) -> bool:
+def _sqlcipher_first_page_verifier(page: bytes, secret: bytearray) -> bool:
     """Defer the cipher profile to the version adapter introduced in Task 6."""
 
     from .sqlcipher import Wechat411363Adapter, verify_first_page

@@ -5,12 +5,17 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
+from typing import Union
 
 
 class SecretBytes:
     """Keep a mutable secret alive only for the duration of a context."""
 
-    def __init__(self, value: bytes):
+    def __init__(self, value: Union[bytes, bytearray, memoryview]):
+        """Copy into exclusively owned storage so the source can be zeroized."""
+
+        # This internal copy is required to separate AccessMaterial ownership from
+        # the scanner buffer, which is cleared immediately after classification.
         self._value = bytearray(value)
         self._active = False
         self._cleared = False

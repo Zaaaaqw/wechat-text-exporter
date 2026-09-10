@@ -122,8 +122,9 @@ class FakeFunction:
 
 
 class FakeAccessKernel32:
-    def __init__(self, regions=None):
-        self.handle = 0x1_0000_0002
+    def __init__(self, regions=None, *, handle=0x1_0000_0002, last_error=87):
+        self.handle = handle
+        self.last_error = last_error
         self.regions = regions or {}
         self.open_calls = []
         self.read_calls = []
@@ -133,6 +134,7 @@ class FakeAccessKernel32:
         self.ReadProcessMemory = FakeFunction(self._read_process_memory)
         self.GetExitCodeProcess = FakeFunction(self._get_exit_code)
         self.CloseHandle = FakeFunction(self._close)
+        self.GetLastError = FakeFunction(lambda: self.last_error)
 
     def _open_process(self, access_mask, inherit, pid):
         self.open_calls.append((access_mask, inherit, pid))
@@ -205,7 +207,7 @@ def test_verified_entries_use_canonical_relative_database_paths(tmp_path):
         records.append(_record(database, secret))
 
     def recording_verifier(page, secret):
-        verifier_calls.append((page, secret))
+        verifier_calls.append((page, bytes(secret)))
         return _verify(page, secret)
 
     source = SyntheticReadableRegionSource(
@@ -281,7 +283,7 @@ def test_candidate_classification_is_independent_of_record_order(tmp_path):
         verifier_calls = []
 
         def verifier(page, candidate):
-            verifier_calls.append(candidate)
+            verifier_calls.append(bytes(candidate))
             return _verify(page, candidate)
 
         material = Wechat411363AccessProvider(
@@ -366,6 +368,36 @@ def test_access_material_is_memory_only_and_its_display_is_redacted(tmp_path):
     assert material.by_relative_path == {}
 
 
+def test_verifier_retained_mutable_candidates_are_zeroized_after_classification(
+    tmp_path
+):
+    discovery = _discovery(tmp_path)
+    database = discovery.db_storage / "message" / "messages.db"
+    expected = b"v" * 32
+    database.write_bytes(_page(expected, b"messages"))
+    retained = []
+    observed = []
+
+    def retaining_verifier(page, candidate):
+        retained.append(candidate)
+        observed.append(bytes(candidate))
+        return _verify(page, candidate)
+
+    material = Wechat411363AccessProvider(
+        SyntheticReadableRegionSource(
+            (_record(database, b"a" * 32) + _record(database, expected),)
+        ),
+        retaining_verifier,
+    ).collect(discovery, Event())
+
+    assert observed == [b"a" * 32, expected]
+    assert all(isinstance(candidate, bytearray) for candidate in retained)
+    assert all(candidate == bytearray(32) for candidate in retained)
+    assert tuple(material.by_relative_path) == ("db_storage/message/messages.db",)
+    with material.by_relative_path["db_storage/message/messages.db"] as secret:
+        assert secret.reveal() == expected
+
+
 def test_pre_cancelled_collection_is_recoverable_without_opening_process(tmp_path):
     cancel = Event()
     cancel.set()
@@ -377,6 +409,18 @@ def test_pre_cancelled_collection_is_recoverable_without_opening_process(tmp_pat
     assert material.recoverable is True
     assert source.open_calls == []
     assert [item.code for item in material.diagnostics] == ["COLLECTION_CANCELLED"]
+
+
+def test_throwing_clock_after_open_still_closes_process(tmp_path):
+    source = SyntheticReadableRegionSource((b"unused",))
+
+    def throwing_clock():
+        raise RuntimeError("synthetic clock failure")
+
+    with pytest.raises(RuntimeError, match="clock failure"):
+        _provider(source, clock=throwing_clock).collect(_discovery(tmp_path), Event())
+
+    assert source.process.closed is True
 
 
 def test_process_disappearance_clears_partial_material_and_is_recoverable(tmp_path):
@@ -446,7 +490,7 @@ def test_verifier_cancellation_stops_before_next_candidate_and_zeroizes_batch(
     verifier_calls = []
 
     def cancelling_verifier(page, candidate):
-        verifier_calls.append(candidate)
+        verifier_calls.append(bytes(candidate))
         cancel.set()
         return _verify(page, candidate)
 
@@ -476,7 +520,7 @@ def test_verifier_deadline_stops_before_next_candidate(tmp_path):
     verifier_calls = []
 
     def slow_verifier(page, candidate):
-        verifier_calls.append(candidate)
+        verifier_calls.append(bytes(candidate))
         now[0] = 2.0
         return _verify(page, candidate)
 
@@ -517,7 +561,7 @@ def test_unmatched_candidate_is_zeroized_before_next_database_verifier(
     def verifier(page, candidate):
         if verifier_calls:
             assert captured[0] == bytearray(32)
-        verifier_calls.append(candidate)
+        verifier_calls.append(bytes(candidate))
         return _verify(page, candidate)
 
     monkeypatch.setattr(access._CipherRecordScanner, "feed", capturing_feed)
@@ -561,7 +605,7 @@ def test_ambiguous_verified_candidates_are_zeroized_before_next_database(
     def verifier(_page, candidate):
         if len(verifier_calls) == 2:
             assert captured[:2] == [bytearray(32), bytearray(32)]
-        verifier_calls.append(candidate)
+        verifier_calls.append(bytes(candidate))
         return True
 
     monkeypatch.setattr(access._CipherRecordScanner, "feed", capturing_feed)
@@ -651,11 +695,83 @@ def test_windows_reader_enforces_rights_and_defines_win32_signatures():
     process = source.open_process(41363, ALLOWED_PROCESS_ACCESS)
 
     assert api.open_calls == [(ALLOWED_PROCESS_ACCESS, False, 41363)]
+    assert ALLOWED_PROCESS_ACCESS & 0x0400 == 0x0400
+    assert ALLOWED_PROCESS_ACCESS & 0x1000 == 0
+    assert api.GetLastError.argtypes == []
+    assert api.GetLastError.restype is wintypes.DWORD
     assert api.OpenProcess.argtypes == [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     assert api.OpenProcess.restype is wintypes.HANDLE
     assert api.ReadProcessMemory.argtypes[0] is wintypes.HANDLE
     assert api.GetExitCodeProcess.argtypes == [wintypes.HANDLE, wintypes.LPDWORD]
     assert api.CloseHandle.argtypes == [wintypes.HANDLE]
+    process.close()
+
+
+@pytest.mark.parametrize(
+    ("error_code", "outcome", "diagnostic"),
+    (
+        (5, "process_access_denied", "PROCESS_ACCESS_DENIED"),
+        (87, "process_invalid", "PROCESS_INVALID"),
+        (6, "process_disappeared", "PROCESS_DISAPPEARED"),
+        (998, "process_query_failed", "PROCESS_QUERY_FAILED"),
+    ),
+)
+def test_open_process_errors_preserve_and_map_win32_codes(
+    tmp_path, error_code, outcome, diagnostic
+):
+    api = FakeAccessKernel32(handle=0, last_error=error_code)
+    source = access_windows.WindowsReadableRegionSource(api)
+
+    material = _provider(source).collect(_discovery(tmp_path), Event())
+
+    assert material.outcome.value == outcome
+    assert material.recoverable is True
+    assert [item.code for item in material.diagnostics] == [diagnostic]
+
+
+def test_open_process_error_preserves_typed_win32_failure():
+    source = access_windows.WindowsReadableRegionSource(
+        FakeAccessKernel32(handle=0, last_error=5)
+    )
+
+    with pytest.raises(access_windows.Win32ProcessError) as raised:
+        source.open_process(41363, ALLOWED_PROCESS_ACCESS)
+
+    assert raised.value.operation == "OpenProcess"
+    assert raised.value.error_code == 5
+
+
+@pytest.mark.parametrize(
+    ("error_code", "outcome", "diagnostic"),
+    (
+        (5, "process_access_denied", "PROCESS_ACCESS_DENIED"),
+        (998, "process_query_failed", "PROCESS_QUERY_FAILED"),
+    ),
+)
+def test_virtual_query_failure_is_not_reported_as_empty_success(
+    tmp_path, error_code, outcome, diagnostic
+):
+    api = FakeAccessKernel32(last_error=error_code)
+    source = access_windows.WindowsReadableRegionSource(api)
+
+    material = _provider(source).collect(_discovery(tmp_path), Event())
+
+    assert material.outcome.value == outcome
+    assert material.recoverable is True
+    assert [item.code for item in material.diagnostics] == [diagnostic]
+
+
+def test_virtual_query_error_preserves_typed_win32_failure():
+    api = FakeAccessKernel32(last_error=5)
+    process = access_windows.WindowsReadableRegionSource(api).open_process(
+        41363, ALLOWED_PROCESS_ACCESS
+    )
+
+    with pytest.raises(access_windows.Win32ProcessError) as raised:
+        tuple(process.readable_regions())
+
+    assert raised.value.operation == "VirtualQueryEx"
+    assert raised.value.error_code == 5
     process.close()
 
 

@@ -5,6 +5,7 @@ import os
 from ctypes import wintypes
 
 from .access import ALLOWED_PROCESS_ACCESS, ReadableRegion
+from .access_errors import ERROR_INVALID_PARAMETER, Win32ProcessError
 
 
 MEM_COMMIT = 0x1000
@@ -46,6 +47,8 @@ def _valid_handle(handle) -> bool:
 
 
 def _configure(kernel32) -> None:
+    kernel32.GetLastError.argtypes = []
+    kernel32.GetLastError.restype = wintypes.DWORD
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.VirtualQueryEx.argtypes = [
@@ -86,7 +89,7 @@ class WindowsReadableRegionSource:
             raise ValueError("only read/query process access is permitted")
         handle = self._kernel32.OpenProcess(access_mask, False, int(pid))
         if not _valid_handle(handle):
-            raise ProcessLookupError(int(pid))
+            raise Win32ProcessError("OpenProcess", self._kernel32.GetLastError())
         return WindowsReadableProcess(self._kernel32, handle)
 
 
@@ -107,7 +110,10 @@ class WindowsReadableProcess:
                 ctypes.sizeof(information),
             )
             if not queried:
-                break
+                error_code = int(self._kernel32.GetLastError())
+                if error_code == ERROR_INVALID_PARAMETER:
+                    break
+                raise Win32ProcessError("VirtualQueryEx", error_code)
             base = int(information.BaseAddress or address)
             size = int(information.RegionSize)
             if size <= 0:
@@ -137,18 +143,24 @@ class WindowsReadableProcess:
             ctypes.byref(count),
         )
         if not succeeded and count.value == 0:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise Win32ProcessError(
+                "ReadProcessMemory",
+                self._kernel32.GetLastError(),
+            )
         return buffer.raw[: count.value]
 
     def is_alive(self) -> bool:
         exit_code = wintypes.DWORD()
-        return bool(
-            self._kernel32.GetExitCodeProcess(
-                self._handle,
-                ctypes.byref(exit_code),
-            )
-            and exit_code.value == STILL_ACTIVE
+        succeeded = self._kernel32.GetExitCodeProcess(
+            self._handle,
+            ctypes.byref(exit_code),
         )
+        if not succeeded:
+            raise Win32ProcessError(
+                "GetExitCodeProcess",
+                self._kernel32.GetLastError(),
+            )
+        return exit_code.value == STILL_ACTIVE
 
     def close(self) -> None:
         if _valid_handle(self._handle):
