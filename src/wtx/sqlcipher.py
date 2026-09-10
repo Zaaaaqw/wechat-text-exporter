@@ -6,14 +6,23 @@ import hashlib
 import hmac
 import os
 import sqlite3
+import stat
+import struct
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
+from typing import Optional
 
 from Crypto.Cipher import AES
 
 
 SQLITE_HEADER = b"SQLite format 3\x00"
+WAL_HEADER_SIZE = 32
+WAL_FRAME_HEADER_SIZE = 24
+WAL_VERSION = 3_007_000
+_WAL_CHECKSUM_ORDERS = {0x377F0682: "little", 0x377F0683: "big"}
+_PUBLISH_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -45,7 +54,13 @@ class CipherParameters:
             raise ValueError("cipher parameters must be positive")
         if self.reserve_size != self.iv_size + self.hmac_size:
             raise ValueError("reserve size must contain exactly IV and HMAC")
-        if self.plaintext_header_size != self.salt_size:
+        if self.key_size not in (16, 24, 32):
+            raise ValueError("unsupported AES key size")
+        if self.iv_size != AES.block_size:
+            raise ValueError("IV size must match the AES block size")
+        if not (
+            self.plaintext_header_size == len(SQLITE_HEADER) == self.salt_size
+        ):
             raise ValueError("salt must replace the plaintext header")
         if self.page_size <= self.reserve_size + self.plaintext_header_size:
             raise ValueError("page contains no encrypted payload")
@@ -59,8 +74,11 @@ class CipherParameters:
             raise ValueError("unsupported HMAC algorithm") from error
         if digest_size != self.hmac_size:
             raise ValueError("HMAC size does not match its algorithm")
-        if (self.page_size - self.reserve_size) % AES.block_size:
-            raise ValueError("encrypted page payload must be block aligned")
+        data_end = self.page_size - self.reserve_size
+        if data_end % AES.block_size or (
+            data_end - self.plaintext_header_size
+        ) % AES.block_size:
+            raise ValueError("all encrypted page payloads must be block aligned")
 
 
 class Wechat411363Adapter:
@@ -117,55 +135,185 @@ def decode_database(
 ) -> None:
     """Decode one authenticated snapshot database and validate the SQLite copy."""
 
-    if len(secret) != params.key_size:
-        raise DecodeError("INVALID_SECRET")
-    source_path, target_path = _validated_paths(Path(source), Path(target))
-    temporary = target_path.with_name(target_path.name + ".decoding")
-    _remove(temporary)
-    _check_cancel(cancel)
+    temporary = None
+    hmac_key = None
     try:
+        if len(secret) != params.key_size:
+            raise DecodeError("INVALID_SECRET")
+        source_path, target_path = _validated_paths(Path(source), Path(target))
+        _check_cancel(cancel)
         file_size = source_path.stat().st_size
         if file_size == 0 or file_size % params.page_size:
             raise DecodeError("TRUNCATED_PAGE")
         target_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = _new_temp_path(target_path)
         with source_path.open("rb") as input_stream:
             first_page = input_stream.read(params.page_size)
             salt = first_page[: params.salt_size]
             hmac_key = _derive_hmac_key(secret, salt, params)
-            try:
-                with temporary.open("xb") as output_stream:
-                    page_number = 1
-                    page = first_page
-                    while page:
-                        _check_cancel(cancel)
-                        if len(page) != params.page_size:
-                            raise DecodeError("TRUNCATED_PAGE")
-                        if not _page_authenticates(
-                            page, page_number, hmac_key, params
-                        ):
-                            raise DecodeError(
-                                "AUTHENTICATION_FAILED", "page={}".format(page_number)
-                            )
-                        output_stream.write(
-                            _decrypt_page(page, page_number, secret, params)
+            with temporary.open("r+b") as output_stream:
+                page_number = 1
+                page = first_page
+                while page:
+                    _check_cancel(cancel)
+                    if len(page) != params.page_size:
+                        raise DecodeError("TRUNCATED_PAGE")
+                    if not _page_authenticates(page, page_number, hmac_key, params):
+                        raise DecodeError(
+                            "AUTHENTICATION_FAILED", "page={}".format(page_number)
                         )
-                        page_number += 1
-                        page = input_stream.read(params.page_size)
-                    output_stream.flush()
-                    os.fsync(output_stream.fileno())
-            finally:
-                _zero(hmac_key)
+                    output_stream.write(
+                        _decrypt_page(page, page_number, secret, params)
+                    )
+                    page_number += 1
+                    page = input_stream.read(params.page_size)
+                _merge_wal(
+                    source_path,
+                    output_stream,
+                    secret,
+                    salt,
+                    hmac_key,
+                    params,
+                    cancel,
+                )
+                output_stream.flush()
+                os.fsync(output_stream.fileno())
         _check_cancel(cancel)
         if not _integrity_ok(temporary, cancel):
             raise DecodeError("INTEGRITY_CHECK_FAILED")
         _check_cancel(cancel)
-        os.replace(str(temporary), str(target_path))
-    except DecodeError:
-        _remove(temporary)
+        with _PUBLISH_LOCK:
+            os.replace(str(temporary), str(target_path))
+        temporary = None
+    except DecodeError as error:
+        cleanup_error = _cleanup_owned(temporary)
+        if cleanup_error is not None:
+            raise DecodeError("CLEANUP_FAILED", cleanup_error) from error
         raise
-    except (OSError, sqlite3.Error) as error:
-        _remove(temporary)
-        raise DecodeError("DECODE_IO_FAILED", type(error).__name__) from error
+    except (OSError, sqlite3.Error, TypeError, ValueError) as error:
+        cleanup_error = _cleanup_owned(temporary)
+        if cleanup_error is not None:
+            raise DecodeError("CLEANUP_FAILED", cleanup_error) from error
+        code = "CRYPTO_FAILED" if isinstance(error, ValueError) else "DECODE_IO_FAILED"
+        raise DecodeError(code, type(error).__name__) from error
+    finally:
+        if hmac_key is not None:
+            _zero(hmac_key)
+
+
+def _merge_wal(
+    source: Path,
+    decoded,
+    secret: bytes,
+    main_salt: bytes,
+    hmac_key: bytearray,
+    params: CipherParameters,
+    cancel: Event,
+) -> None:
+    wal_path = source.with_name(source.name + "-wal")
+    try:
+        wal_state = wal_path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(wal_state.st_mode) or not stat.S_ISREG(wal_state.st_mode):
+        raise DecodeError("WAL_HEADER_INVALID")
+    frame_size = WAL_FRAME_HEADER_SIZE + params.page_size
+    if wal_state.st_size < WAL_HEADER_SIZE:
+        raise DecodeError("WAL_TRUNCATED")
+    payload_size = wal_state.st_size - WAL_HEADER_SIZE
+    if payload_size % frame_size:
+        raise DecodeError("WAL_TRUNCATED")
+    frame_count = payload_size // frame_size
+    base_pages = decoded.tell() // params.page_size
+    max_pages = base_pages + frame_count
+    with wal_path.open("rb") as wal_stream:
+        header = wal_stream.read(WAL_HEADER_SIZE)
+        if len(header) != WAL_HEADER_SIZE:
+            raise DecodeError("WAL_TRUNCATED")
+        magic, version, page_size = struct.unpack(">III", header[:12])
+        checksum_order = _WAL_CHECKSUM_ORDERS.get(magic)
+        if checksum_order is None:
+            raise DecodeError("WAL_HEADER_INVALID")
+        if version != WAL_VERSION:
+            raise DecodeError("WAL_UNSUPPORTED")
+        if page_size != params.page_size:
+            raise DecodeError("WAL_PAGE_SIZE_MISMATCH")
+        checksum = _wal_checksum(header[:24], (0, 0), checksum_order)
+        if checksum != struct.unpack(">II", header[24:32]):
+            raise DecodeError("WAL_CHECKSUM_FAILED", "header")
+        wal_salt = header[16:24]
+        with tempfile.TemporaryFile(
+            mode="w+b", dir=str(Path(decoded.name).parent), prefix=".wtx-wal-"
+        ) as staged:
+            staged_count = 0
+            for frame_index in range(1, frame_count + 1):
+                _check_cancel(cancel)
+                frame_header = wal_stream.read(WAL_FRAME_HEADER_SIZE)
+                page = wal_stream.read(params.page_size)
+                if (
+                    len(frame_header) != WAL_FRAME_HEADER_SIZE
+                    or len(page) != params.page_size
+                ):
+                    raise DecodeError("WAL_TRUNCATED")
+                page_number, commit_size = struct.unpack(">II", frame_header[:8])
+                if frame_header[8:16] != wal_salt:
+                    raise DecodeError("WAL_SALT_MISMATCH", "frame={}".format(frame_index))
+                checksum = _wal_checksum(
+                    frame_header[:8] + page, checksum, checksum_order
+                )
+                if checksum != struct.unpack(">II", frame_header[16:24]):
+                    raise DecodeError(
+                        "WAL_CHECKSUM_FAILED", "frame={}".format(frame_index)
+                    )
+                if page_number == 0 or page_number > max_pages:
+                    raise DecodeError("WAL_PAGE_INVALID", "frame={}".format(frame_index))
+                if page_number == 1 and page[: params.salt_size] != main_salt:
+                    raise DecodeError("WAL_SALT_MISMATCH", "database-page=1")
+                if not _page_authenticates(page, page_number, hmac_key, params):
+                    raise DecodeError(
+                        "WAL_AUTHENTICATION_FAILED", "frame={}".format(frame_index)
+                    )
+                staged.write(struct.pack(">I", page_number))
+                staged.write(_decrypt_page(page, page_number, secret, params))
+                staged_count += 1
+                if commit_size:
+                    if commit_size > max_pages:
+                        raise DecodeError(
+                            "WAL_PAGE_INVALID", "commit={}".format(frame_index)
+                        )
+                    _apply_staged_pages(staged, staged_count, decoded, params, cancel)
+                    decoded.truncate(commit_size * params.page_size)
+                    decoded.seek(0, os.SEEK_END)
+                    staged.seek(0)
+                    staged.truncate(0)
+                    staged_count = 0
+            if wal_stream.read(1):
+                raise DecodeError("WAL_TRUNCATED")
+
+
+def _apply_staged_pages(staged, count, decoded, params, cancel) -> None:
+    staged.seek(0)
+    for _ in range(count):
+        _check_cancel(cancel)
+        page_number_raw = staged.read(4)
+        page = staged.read(params.page_size)
+        if len(page_number_raw) != 4 or len(page) != params.page_size:
+            raise DecodeError("WAL_TRUNCATED")
+        page_number = int.from_bytes(page_number_raw, "big")
+        decoded.seek((page_number - 1) * params.page_size)
+        decoded.write(page)
+
+
+def _wal_checksum(data, initial, byteorder):
+    if len(data) % 8:
+        raise DecodeError("WAL_HEADER_INVALID")
+    first, second = initial
+    for offset in range(0, len(data), 8):
+        word1 = int.from_bytes(data[offset : offset + 4], byteorder)
+        word2 = int.from_bytes(data[offset + 4 : offset + 8], byteorder)
+        first = (first + word1 + second) & 0xFFFFFFFF
+        second = (second + word2 + first) & 0xFFFFFFFF
+    return first, second
 
 
 def _derive_hmac_key(
@@ -239,15 +387,18 @@ def _integrity_ok(path: Path, cancel: Event) -> bool:
 def _validated_paths(source: Path, target: Path) -> tuple[Path, Path]:
     try:
         source_path = source.resolve(strict=True)
+        target_path = target.resolve(strict=False)
     except (OSError, RuntimeError) as error:
         raise DecodeError("SOURCE_NOT_FOUND") from error
-    target_path = target.resolve(strict=False)
+    if not source_path.is_file():
+        raise DecodeError("SOURCE_NOT_FOUND")
     snapshot_root = source_path.parent
     try:
         target_path.relative_to(snapshot_root)
     except ValueError as error:
         raise DecodeError("INVALID_TARGET") from error
-    if target_path == source_path or target_path.is_dir():
+    wal_path = source_path.with_name(source_path.name + "-wal")
+    if target_path in (source_path, wal_path) or target_path.is_dir():
         raise DecodeError("INVALID_TARGET")
     return source_path, target_path
 
@@ -257,11 +408,31 @@ def _check_cancel(cancel: Event) -> None:
         raise DecodeError("CANCELLED")
 
 
-def _remove(path: Path) -> None:
+def _new_temp_path(target: Path) -> Path:
+    descriptor, name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=".{}-".format(target.name), suffix=".decoding"
+    )
+    try:
+        os.close(descriptor)
+    except OSError:
+        try:
+            Path(name).unlink()
+        except OSError:
+            pass
+        raise
+    return Path(name)
+
+
+def _cleanup_owned(path: Optional[Path]) -> Optional[str]:
+    if path is None:
+        return None
     try:
         path.unlink()
+        return None
     except FileNotFoundError:
-        pass
+        return None
+    except OSError as error:
+        return type(error).__name__
 
 
 def _zero(value: bytearray) -> None:

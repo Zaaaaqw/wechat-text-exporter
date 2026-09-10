@@ -1,4 +1,7 @@
 import hashlib
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
@@ -7,7 +10,9 @@ import pytest
 from fixture_factory import (
     FIXTURE_SECRET,
     authenticate_changed_ciphertext,
+    corrupt_wal_page_hmac_with_valid_checksum,
     create_encrypted_fixture,
+    create_encrypted_wal_fixture,
 )
 from wtx.sqlcipher import (
     CipherParameters,
@@ -241,3 +246,252 @@ def test_secret_length_is_checked_without_echoing_secret(tmp_path: Path) -> None
         )
     assert caught.value.code == "INVALID_SECRET"
     assert secret.decode() not in str(caught.value)
+
+
+def test_committed_wal_frames_are_merged_before_integrity_check(tmp_path: Path) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path)
+    target = tmp_path / "decoded.db"
+
+    decode_database(
+        source,
+        target,
+        keys[source.name],
+        Wechat411363Adapter.parameters,
+        Event(),
+    )
+
+    connection = sqlite3.connect(target)
+    try:
+        assert connection.execute(
+            "SELECT content FROM messages ORDER BY id"
+        ).fetchall() == [("hello",), ("second page fixture",), ("wal-only",)]
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("damage", "expected"),
+    [
+        ("truncated", "WAL_TRUNCATED"),
+        ("magic", "WAL_HEADER_INVALID"),
+        ("version", "WAL_UNSUPPORTED"),
+        ("page_size", "WAL_PAGE_SIZE_MISMATCH"),
+        ("header_checksum", "WAL_CHECKSUM_FAILED"),
+        ("salt", "WAL_SALT_MISMATCH"),
+        ("checksum", "WAL_CHECKSUM_FAILED"),
+        ("page_hmac", "WAL_AUTHENTICATION_FAILED"),
+    ],
+)
+def test_existing_invalid_wal_is_never_silently_ignored(
+    tmp_path: Path, damage: str, expected: str
+) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path)
+    wal = source.with_name(source.name + "-wal")
+    raw = bytearray(wal.read_bytes())
+    if damage == "truncated":
+        raw = raw[:-1]
+    elif damage == "magic":
+        raw[0] ^= 1
+    elif damage == "version":
+        raw[4:8] = (1).to_bytes(4, "big")
+    elif damage == "page_size":
+        raw[8:12] = (2048).to_bytes(4, "big")
+    elif damage == "header_checksum":
+        raw[24] ^= 1
+    elif damage == "salt":
+        raw[40] ^= 1
+    elif damage == "checksum":
+        raw[48] ^= 1
+    elif damage == "page_hmac":
+        raw = bytearray(
+            corrupt_wal_page_hmac_with_valid_checksum(
+                bytes(raw), Wechat411363Adapter.parameters
+            )
+        )
+    wal.write_bytes(raw)
+    target = tmp_path / "decoded.db"
+
+    with pytest.raises(DecodeError) as caught:
+        decode_database(
+            source,
+            target,
+            keys[source.name],
+            Wechat411363Adapter.parameters,
+            Event(),
+        )
+
+    assert caught.value.code == expected
+    assert not target.exists()
+
+
+def test_valid_uncommitted_wal_tail_is_ignored(tmp_path: Path) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path, uncommitted_tail=True)
+    target = tmp_path / "decoded.db"
+
+    decode_database(
+        source,
+        target,
+        keys[source.name],
+        Wechat411363Adapter.parameters,
+        Event(),
+    )
+
+    connection = sqlite3.connect(target)
+    try:
+        contents = connection.execute(
+            "SELECT content FROM messages ORDER BY id"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert contents == [("hello",), ("second page fixture",), ("wal-only",)]
+
+
+def test_cancellation_while_entering_wal_merge_cleans_owned_temp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path)
+    cancel = Event()
+    import wtx.sqlcipher as module
+
+    original = module._page_authenticates
+    main_pages = source.stat().st_size // Wechat411363Adapter.parameters.page_size
+    calls = 0
+
+    def stop_after_main(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = original(*args, **kwargs)
+        if calls == main_pages:
+            cancel.set()
+        return result
+
+    monkeypatch.setattr(module, "_page_authenticates", stop_after_main)
+    target = tmp_path / "decoded.db"
+    with pytest.raises(DecodeError) as caught:
+        decode_database(
+            source,
+            target,
+            keys[source.name],
+            Wechat411363Adapter.parameters,
+            cancel,
+        )
+    assert caught.value.code == "CANCELLED"
+    assert not target.exists()
+    assert not tuple(tmp_path.glob("*.decoding"))
+
+
+def test_concurrent_calls_use_distinct_owned_temporary_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source, keys = create_encrypted_fixture(tmp_path)
+    import wtx.sqlcipher as module
+
+    barrier = threading.Barrier(2)
+    observed = []
+
+    def concurrent_integrity(path, _cancel):
+        observed.append(path)
+        barrier.wait(timeout=5)
+        return path.is_file()
+
+    monkeypatch.setattr(module, "_integrity_ok", concurrent_integrity)
+    target = tmp_path / "decoded.db"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(
+                decode_database,
+                source,
+                target,
+                keys[source.name],
+                Wechat411363Adapter.parameters,
+                Event(),
+            )
+            for _ in range(2)
+        ]
+        for future in futures:
+            future.result(timeout=10)
+
+    assert len(set(observed)) == 2
+    assert target.is_file()
+    assert not tuple(tmp_path.glob("*.decoding"))
+
+
+def test_failure_preserves_unowned_legacy_temp_file(tmp_path: Path) -> None:
+    source, _ = create_encrypted_fixture(tmp_path)
+    sentinel = tmp_path / "decoded.db.decoding"
+    sentinel.write_bytes(b"not-created-by-this-call")
+
+    with pytest.raises(DecodeError):
+        decode_database(
+            source,
+            tmp_path / "decoded.db",
+            bytes(reversed(FIXTURE_SECRET)),
+            Wechat411363Adapter.parameters,
+            Event(),
+        )
+
+    assert sentinel.read_bytes() == b"not-created-by-this-call"
+
+
+def test_wal_and_main_snapshot_sources_remain_unchanged(tmp_path: Path) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path)
+    wal = source.with_name(source.name + "-wal")
+    hashes = {
+        source: hashlib.sha256(source.read_bytes()).digest(),
+        wal: hashlib.sha256(wal.read_bytes()).digest(),
+    }
+
+    decode_database(
+        source,
+        tmp_path / "decoded.db",
+        keys[source.name],
+        Wechat411363Adapter.parameters,
+        Event(),
+    )
+
+    assert {
+        path: hashlib.sha256(path.read_bytes()).digest() for path in hashes
+    } == hashes
+
+
+def test_crypto_value_error_is_normalized_and_cleans_temp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source, keys = create_encrypted_fixture(tmp_path)
+    import wtx.sqlcipher as module
+
+    monkeypatch.setattr(
+        module.AES,
+        "new",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("crypto detail")),
+    )
+    target = tmp_path / "decoded.db"
+    with pytest.raises(DecodeError) as caught:
+        decode_database(
+            source,
+            target,
+            keys[source.name],
+            Wechat411363Adapter.parameters,
+            Event(),
+        )
+    assert caught.value.code == "CRYPTO_FAILED"
+    assert "crypto detail" not in str(caught.value)
+    assert not target.exists()
+    assert not tuple(tmp_path.glob(".*.decoding"))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"key_size": 15},
+        {"iv_size": 8, "reserve_size": 72},
+        {"plaintext_header_size": 8, "salt_size": 8},
+        {"page_size": 4097},
+    ],
+)
+def test_invalid_aes_and_page_geometry_is_rejected(changes) -> None:
+    values = Wechat411363Adapter.parameters.__dict__.copy()
+    values.update(changes)
+    with pytest.raises(ValueError):
+        CipherParameters(**values)

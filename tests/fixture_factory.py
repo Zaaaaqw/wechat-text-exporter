@@ -6,8 +6,9 @@ import hashlib
 import hmac
 import os
 import sqlite3
+import struct
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA512
@@ -59,14 +60,61 @@ def create_encrypted_fixture(root: Path) -> Tuple[Path, Dict[str, bytes]]:
     return encrypted, {encrypted.name: FIXTURE_SECRET}
 
 
+def create_encrypted_wal_fixture(
+    root: Path, *, uncommitted_tail: bool = False
+) -> Tuple[Path, Dict[str, bytes]]:
+    """Create a main snapshot plus a committed row that exists only in its WAL."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    source = root / "snapshot.db"
+    _create_plain_database(source)
+    _add_reserved_bytes(source, Wechat411363Adapter.parameters.reserve_size)
+    connection = sqlite3.connect(source)
+    try:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute(
+            "INSERT INTO messages(sender, created_at, content) VALUES (?, ?, ?)",
+            ("alice", 1_700_000_002, "wal-only"),
+        )
+        connection.commit()
+        if uncommitted_tail:
+            connection.execute(
+                "INSERT INTO messages(sender, created_at, content) VALUES (?, ?, ?)",
+                ("alice", 1_700_000_003, "uncommitted-tail"),
+            )
+            connection.commit()
+        main_plain = source.read_bytes()
+        wal_plain = source.with_name(source.name + "-wal").read_bytes()
+    finally:
+        connection.close()
+    params = Wechat411363Adapter.parameters
+    salt = bytes(range(16, 16 + params.salt_size))
+    source.write_bytes(encrypt_database_bytes(main_plain, FIXTURE_SECRET, params, salt=salt))
+    source.with_name(source.name + "-wal").write_bytes(
+        _encrypt_wal_bytes(
+            wal_plain,
+            FIXTURE_SECRET,
+            params,
+            salt,
+            clear_last_commit=uncommitted_tail,
+        )
+    )
+    return source, {source.name: FIXTURE_SECRET}
+
+
 def encrypt_database_bytes(
-    plaintext: bytes, secret: bytes, params: CipherParameters
+    plaintext: bytes,
+    secret: bytes,
+    params: CipherParameters,
+    *,
+    salt: Optional[bytes] = None,
 ) -> bytes:
     """Transform valid reserved-byte SQLite pages using the production profile."""
 
     assert plaintext.startswith(SQLITE_HEADER)
     assert len(plaintext) % params.page_size == 0
-    salt = bytes(range(16, 16 + params.salt_size))
+    salt = salt or bytes(range(16, 16 + params.salt_size))
     hmac_key = PBKDF2(
         secret,
         bytes(value ^ params.hmac_salt_mask for value in salt),
@@ -101,6 +149,137 @@ def encrypt_database_bytes(
         ] = digest
         output.extend(encoded)
     return bytes(output)
+
+
+def _encrypt_wal_bytes(
+    plaintext: bytes,
+    secret: bytes,
+    params: CipherParameters,
+    salt: bytes,
+    *,
+    clear_last_commit: bool = False,
+) -> bytes:
+    output = bytearray(plaintext[:32])
+    magic, _version, page_size = struct.unpack(">III", plaintext[:12])
+    checksum_order = "little" if magic == 0x377F0682 else "big"
+    assert page_size == params.page_size
+    checksum = _wal_checksum(output[:24], (0, 0), checksum_order)
+    assert checksum == struct.unpack(">II", output[24:32])
+    position = 32
+    frame_index = 0
+    frame_count = (len(plaintext) - 32) // (24 + params.page_size)
+    while position < len(plaintext):
+        frame_index += 1
+        frame_header = bytearray(plaintext[position : position + 24])
+        if clear_last_commit and frame_index == frame_count:
+            frame_header[4:8] = bytes(4)
+        page_number = int.from_bytes(frame_header[:4], "big")
+        page = plaintext[position + 24 : position + 24 + params.page_size]
+        encrypted_page = _encrypt_page(
+            page, page_number, secret, params, salt, iv_counter=10_000 + frame_index
+        )
+        checksum = _wal_checksum(
+            bytes(frame_header[:8]) + encrypted_page, checksum, checksum_order
+        )
+        frame_header[16:24] = struct.pack(">II", *checksum)
+        output.extend(frame_header)
+        output.extend(encrypted_page)
+        position += 24 + params.page_size
+    return bytes(output)
+
+
+def corrupt_wal_page_hmac_with_valid_checksum(
+    encrypted: bytes, params: CipherParameters
+) -> bytes:
+    """Change one page HMAC while retaining valid outer WAL checksums."""
+
+    output = bytearray(encrypted)
+    output[32 + 24 + params.page_size - 1] ^= 1
+    magic = int.from_bytes(output[:4], "big")
+    byteorder = "little" if magic == 0x377F0682 else "big"
+    checksum = _wal_checksum(output[:24], (0, 0), byteorder)
+    position = 32
+    while position < len(output):
+        frame_header = output[position : position + 24]
+        page = output[position + 24 : position + 24 + params.page_size]
+        checksum = _wal_checksum(bytes(frame_header[:8]) + bytes(page), checksum, byteorder)
+        output[position + 16 : position + 24] = struct.pack(">II", *checksum)
+        position += 24 + params.page_size
+    return bytes(output)
+
+
+def _encrypt_page(
+    page: bytes,
+    page_number: int,
+    secret: bytes,
+    params: CipherParameters,
+    salt: bytes,
+    *,
+    iv_counter: int,
+) -> bytes:
+    hmac_key = PBKDF2(
+        secret,
+        bytes(value ^ params.hmac_salt_mask for value in salt),
+        dkLen=params.key_size,
+        count=params.hmac_kdf_iterations,
+        hmac_hash_module=SHA512,
+    )
+    offset = params.plaintext_header_size if page_number == 1 else 0
+    data_end = params.page_size - params.reserve_size
+    iv = hashlib.sha256(b"fixture-iv" + iv_counter.to_bytes(8, "big")).digest()[
+        : params.iv_size
+    ]
+    ciphertext = AES.new(secret, AES.MODE_CBC, iv).encrypt(page[offset:data_end])
+    digest = hmac.new(
+        hmac_key,
+        ciphertext + iv + page_number.to_bytes(4, params.page_number_byteorder),
+        params.hmac_algorithm,
+    ).digest()
+    encoded = bytearray(params.page_size)
+    if page_number == 1:
+        encoded[: params.salt_size] = salt
+    encoded[offset:data_end] = ciphertext
+    encoded[data_end : data_end + params.iv_size] = iv
+    encoded[data_end + params.iv_size :] = digest
+    return bytes(encoded)
+
+
+def _wal_checksum(
+    data: bytes, initial: Tuple[int, int], byteorder: str
+) -> Tuple[int, int]:
+    assert len(data) % 8 == 0
+    first, second = initial
+    for offset in range(0, len(data), 8):
+        word1 = int.from_bytes(data[offset : offset + 4], byteorder)
+        word2 = int.from_bytes(data[offset + 4 : offset + 8], byteorder)
+        first = (first + word1 + second) & 0xFFFFFFFF
+        second = (second + word2 + first) & 0xFFFFFFFF
+    return first, second
+
+
+def _create_plain_database(path: Path) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("PRAGMA page_size=4096")
+        connection.execute("VACUUM")
+        connection.execute(
+            "CREATE TABLE contacts (username TEXT PRIMARY KEY, display_name TEXT)"
+        )
+        connection.execute(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, sender TEXT, "
+            "created_at INTEGER, content TEXT)"
+        )
+        connection.execute("INSERT INTO contacts VALUES ('alice', '艾丽丝')")
+        connection.executemany(
+            "INSERT INTO messages(sender, created_at, content) VALUES (?, ?, ?)",
+            [
+                ("alice", 1_700_000_000, "hello"),
+                ("alice", 1_700_000_001, "second page fixture"),
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def authenticate_changed_ciphertext(
