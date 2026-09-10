@@ -2,11 +2,12 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
-import wtx.discovery as discovery
+import wtx.discovery_windows as discovery_windows
 
 from wtx.discovery import (
     CONFIG_SCAN_MAX_BYTES,
     CONFIG_SCAN_MAX_DEPTH,
+    CONFIG_SCAN_MAX_ENTRIES,
     SUPPORTED_WECHAT_VERSION,
     CurrentUserConfigSource,
     CurrentUserRegistrySource,
@@ -252,6 +253,35 @@ def test_manual_path_must_itself_be_the_account_root(tmp_path):
     assert raised.value.code == "ACCOUNT_NOT_FOUND"
 
 
+def test_manual_path_rejects_account_that_mismatches_known_hint(tmp_path):
+    selected = make_account(tmp_path, "wxid_stale")
+
+    with pytest.raises(DiscoveryError) as raised:
+        discover_current_account(
+            FakeProcessSource(supported_process(account_id="wxid_current")),
+            FakePathSource(),
+            FakePathSource(),
+            manual_path=selected,
+            default_roots=(),
+        )
+
+    assert raised.value.code == "ACCOUNT_MISMATCH"
+
+
+def test_manual_path_matches_normalized_process_account_hint(tmp_path):
+    selected = make_account(tmp_path, "wxid_current")
+
+    result = discover_current_account(
+        FakeProcessSource(supported_process(account_id="  WXID_CURRENT  ")),
+        FakePathSource(),
+        FakePathSource(),
+        manual_path=selected,
+        default_roots=(),
+    )
+
+    assert result.account_root == selected.resolve()
+
+
 def test_config_scanner_is_limited_to_depth_three(tmp_path):
     shallow_account = make_account(tmp_path / "data", "shallow")
     deep_account = make_account(tmp_path / "data", "deep")
@@ -286,6 +316,28 @@ def test_config_scanner_reads_at_most_ten_mib_in_total(tmp_path):
 
     assert source.candidate_roots() == ()
     assert source.bytes_read == CONFIG_SCAN_MAX_BYTES
+
+
+def test_config_scanner_stops_after_deterministic_entry_cap(tmp_path):
+    config_root = tmp_path / "config"
+    config_root.mkdir()
+    for index in range(100):
+        (config_root / "empty-{:03d}.ini".format(index)).touch()
+
+    source = CurrentUserConfigSource(roots=(config_root,), max_entries=32)
+
+    assert source.candidate_roots() == ()
+    assert source.entries_seen == 32
+    assert source.max_entries == 32
+    assert CONFIG_SCAN_MAX_ENTRIES >= source.max_entries
+
+
+def test_config_scanner_clamps_entry_cap_to_safe_maximum(tmp_path):
+    source = CurrentUserConfigSource(
+        roots=(tmp_path,), max_entries=CONFIG_SCAN_MAX_ENTRIES + 1
+    )
+
+    assert source.max_entries == CONFIG_SCAN_MAX_ENTRIES
 
 
 class FakeRegistryKey:
@@ -339,6 +391,7 @@ def test_windows_process_source_uses_version_reader_for_real_executable():
     source = WindowsProcessSource(
         process_enumerator=lambda: ((99, executable),),
         version_reader=lambda path: calls.append(path) or "4.1.13.63",
+        account_hint_resolver=lambda _pid, _path: None,
     )
 
     assert source.running_wechat() == (
@@ -375,7 +428,9 @@ def test_windows_process_source_uses_production_account_hint_resolver(monkeypatc
         calls.append((pid, path))
         return "wxid_current"
 
-    monkeypatch.setattr(discovery, "resolve_current_account_hint", resolve_account_hint)
+    monkeypatch.setattr(
+        discovery_windows, "resolve_current_account_hint", resolve_account_hint
+    )
     source = WindowsProcessSource(
         process_enumerator=lambda: ((99, executable),),
         version_reader=lambda _path: SUPPORTED_WECHAT_VERSION,
@@ -396,21 +451,23 @@ def test_production_account_hint_resolver_reads_command_line_path_metadata(
         calls.append(pid)
         return '"{}" --user-data-dir "{}"'.format(executable, account)
 
-    monkeypatch.setattr(discovery, "_read_windows_process_command_line", read_command_line)
+    monkeypatch.setattr(
+        discovery_windows, "_read_windows_process_command_line", read_command_line
+    )
 
-    assert discovery.resolve_current_account_hint(99, executable) == account.name
+    assert discovery_windows.resolve_current_account_hint(99, executable) == account.name
     assert calls == [99]
 
 
 def test_production_account_hint_resolver_has_deterministic_none_fallback(monkeypatch):
     executable = Path(r"C:\Tencent\Weixin.exe")
     monkeypatch.setattr(
-        discovery,
+        discovery_windows,
         "_read_windows_process_command_line",
         lambda _pid: '"{}" --mode normal'.format(executable),
     )
 
-    assert discovery.resolve_current_account_hint(99, executable) is None
+    assert discovery_windows.resolve_current_account_hint(99, executable) is None
 
 
 def test_windows_process_source_uses_none_when_account_hint_is_unavailable():
