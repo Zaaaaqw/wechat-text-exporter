@@ -1,0 +1,275 @@
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+import pytest
+
+from wtx.discovery import (
+    CONFIG_SCAN_MAX_BYTES,
+    CONFIG_SCAN_MAX_DEPTH,
+    SUPPORTED_WECHAT_VERSION,
+    CurrentUserConfigSource,
+    CurrentUserRegistrySource,
+    DiscoveryError,
+    ProcessInfo,
+    WindowsProcessSource,
+    discover_current_account,
+    validate_account_root,
+)
+
+
+class FakeProcessSource:
+    def __init__(self, *processes):
+        self.processes = processes
+
+    def running_wechat(self):
+        return self.processes
+
+
+class FakePathSource:
+    def __init__(self, *roots):
+        self.roots = roots
+        self.calls = 0
+
+    def candidate_roots(self):
+        self.calls += 1
+        return self.roots
+
+
+def make_account(root: Path, account_id: str = "wxid_current") -> Path:
+    account = root / account_id
+    for role in ("message", "contact", "session"):
+        (account / "db_storage" / role).mkdir(parents=True)
+    return account
+
+
+def supported_process(account_id=None):
+    return ProcessInfo(
+        pid=41363,
+        executable=Path(r"C:\Program Files\Tencent\Weixin.exe"),
+        version=SUPPORTED_WECHAT_VERSION,
+        account_id=account_id,
+    )
+
+
+def test_accepts_supported_weixin_and_returns_immutable_discovery_result(tmp_path):
+    account = make_account(tmp_path)
+
+    result = discover_current_account(
+        FakeProcessSource(supported_process()),
+        FakePathSource(account),
+        FakePathSource(),
+        default_roots=(),
+    )
+
+    assert result.executable.name == "Weixin.exe"
+    assert result.version == "4.1.13.63"
+    assert result.pid == 41363
+    assert result.account_id == "wxid_current"
+    assert result.account_root == account.resolve()
+    assert result.db_storage == account.resolve() / "db_storage"
+    with pytest.raises(FrozenInstanceError):
+        result.pid = 1
+
+
+def test_rejects_unsupported_version_before_any_content_source_is_scanned():
+    configs = FakePathSource()
+    registry = FakePathSource()
+    process = ProcessInfo(7, Path("Weixin.exe"), "4.1.12.1")
+
+    with pytest.raises(DiscoveryError) as raised:
+        discover_current_account(
+            FakeProcessSource(process),
+            configs,
+            registry,
+            default_roots=(),
+        )
+
+    assert raised.value.code == "UNSUPPORTED_VERSION"
+    assert configs.calls == 0
+    assert registry.calls == 0
+
+
+def test_config_candidate_wins_over_registry_and_default_candidates(tmp_path):
+    configured = make_account(tmp_path / "configured", "wxid_config")
+    registered = make_account(tmp_path / "registered", "wxid_registry")
+    default = make_account(tmp_path / "default", "wxid_default")
+    registry = FakePathSource(registered)
+
+    result = discover_current_account(
+        FakeProcessSource(supported_process()),
+        FakePathSource(configured),
+        registry,
+        default_roots=(default,),
+    )
+
+    assert result.account_root == configured.resolve()
+    assert registry.calls == 0
+
+
+@pytest.mark.parametrize("missing", ["message", "contact", "session"])
+def test_account_requires_all_three_database_role_directories(tmp_path, missing):
+    account = make_account(tmp_path)
+    (account / "db_storage" / missing).rmdir()
+
+    assert not validate_account_root(account)
+
+
+def test_account_structure_requires_directories_not_same_named_files(tmp_path):
+    account = make_account(tmp_path)
+    role = account / "db_storage" / "message"
+    role.rmdir()
+    role.write_text("not a directory", encoding="utf-8")
+
+    assert not validate_account_root(account)
+
+
+def test_current_account_identifier_from_process_config_beats_other_accounts(tmp_path):
+    accounts = tmp_path / "xwechat_files"
+    make_account(accounts, "wxid_old")
+    current = make_account(accounts, "wxid_current")
+
+    result = discover_current_account(
+        FakeProcessSource(supported_process(account_id="wxid_current")),
+        FakePathSource(accounts),
+        FakePathSource(),
+        default_roots=(),
+    )
+
+    assert result.account_id == "wxid_current"
+    assert result.account_root == current.resolve()
+
+
+def test_manual_path_uses_the_same_structure_validation(tmp_path):
+    invalid = tmp_path / "invalid"
+    invalid.mkdir()
+
+    with pytest.raises(DiscoveryError) as raised:
+        discover_current_account(
+            FakeProcessSource(supported_process()),
+            FakePathSource(),
+            FakePathSource(),
+            manual_path=invalid,
+            default_roots=(),
+        )
+    assert raised.value.code == "ACCOUNT_NOT_FOUND"
+
+    valid = make_account(tmp_path, "selected")
+    result = discover_current_account(
+        FakeProcessSource(supported_process()),
+        FakePathSource(),
+        FakePathSource(),
+        manual_path=valid,
+        default_roots=(),
+    )
+    assert result.account_root == valid.resolve()
+
+
+def test_manual_path_must_itself_be_the_account_root(tmp_path):
+    container = tmp_path / "xwechat_files"
+    make_account(container, "selected")
+
+    with pytest.raises(DiscoveryError) as raised:
+        discover_current_account(
+            FakeProcessSource(supported_process()),
+            FakePathSource(),
+            FakePathSource(),
+            manual_path=container,
+            default_roots=(),
+        )
+
+    assert raised.value.code == "ACCOUNT_NOT_FOUND"
+
+
+def test_config_scanner_is_limited_to_depth_three(tmp_path):
+    shallow_account = make_account(tmp_path / "data", "shallow")
+    deep_account = make_account(tmp_path / "data", "deep")
+    config_root = tmp_path / "config"
+    at_limit = config_root.joinpath(*("one",) * CONFIG_SCAN_MAX_DEPTH)
+    too_deep = config_root.joinpath(*("two",) * (CONFIG_SCAN_MAX_DEPTH + 1))
+    at_limit.mkdir(parents=True)
+    too_deep.mkdir(parents=True)
+    (at_limit / "settings.ini").write_text(
+        f"save_path={shallow_account}\n", encoding="utf-8"
+    )
+    (too_deep / "settings.ini").write_text(
+        f"save_path={deep_account}\n", encoding="utf-8"
+    )
+
+    candidates = CurrentUserConfigSource(roots=(config_root,)).candidate_roots()
+
+    assert shallow_account in candidates
+    assert deep_account not in candidates
+
+
+def test_config_scanner_reads_at_most_ten_mib_in_total(tmp_path):
+    account = make_account(tmp_path / "data")
+    config_root = tmp_path / "config"
+    config_root.mkdir()
+    (config_root / "a-padding.dat").write_bytes(b"x" * CONFIG_SCAN_MAX_BYTES)
+    (config_root / "z-settings.ini").write_text(
+        f"save_path={account}\n", encoding="utf-8"
+    )
+
+    source = CurrentUserConfigSource(roots=(config_root,))
+
+    assert source.candidate_roots() == ()
+    assert source.bytes_read == CONFIG_SCAN_MAX_BYTES
+
+
+class FakeRegistryKey:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+
+class FakeWinreg:
+    HKEY_CURRENT_USER = object()
+    HKEY_LOCAL_MACHINE = object()
+    REG_SZ = 1
+    REG_EXPAND_SZ = 2
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.opened_hives = []
+        self.values = [
+            ("InstallLocation", r"C:\Program Files\Tencent", self.REG_SZ),
+            ("SavePath", self.path, self.REG_SZ),
+        ]
+
+    def OpenKey(self, hive, _path):
+        self.opened_hives.append(hive)
+        return FakeRegistryKey()
+
+    def EnumValue(self, _key, index):
+        if index >= len(self.values):
+            raise OSError
+        return self.values[index]
+
+
+def test_registry_source_reads_only_current_user_path_like_values(tmp_path):
+    account = make_account(tmp_path)
+    registry_api = FakeWinreg(account)
+
+    candidates = CurrentUserRegistrySource(
+        key_paths=(r"Software\Tencent\Weixin",), registry_module=registry_api
+    ).candidate_roots()
+
+    assert candidates == (account,)
+    assert registry_api.opened_hives == [registry_api.HKEY_CURRENT_USER]
+
+
+def test_windows_process_source_uses_version_reader_for_real_executable():
+    executable = Path(r"C:\Tencent\Weixin.exe")
+    calls = []
+
+    source = WindowsProcessSource(
+        process_enumerator=lambda: ((99, executable),),
+        version_reader=lambda path: calls.append(path) or "4.1.13.63",
+    )
+
+    assert source.running_wechat() == (
+        ProcessInfo(99, executable, "4.1.13.63"),
+    )
+    assert calls == [executable]
