@@ -33,7 +33,7 @@ MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
 SHANGHAI_TIMEZONE = timezone(timedelta(hours=8), "Asia/Shanghai")
 _MESSAGE_TABLE = re.compile(r"^Msg_[0-9A-Fa-f]+$")
 _GROUP_PREFIX = re.compile(r"^([^:\n]+):\n", re.DOTALL)
-_XML_DECLARATION = re.compile(br"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_DECLARATION = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _LOGICAL_COLUMNS = (
     "message_id",
     "conversation_id",
@@ -124,9 +124,7 @@ def _decompress_zstd(value: object) -> str:
 
 def _xml_text(value: object) -> str:
     raw = _bounded_bytes(value)
-    # Removing NULs also exposes UTF-16/32 declaration spellings to the ASCII
-    # guard before ElementTree sees them.
-    if _XML_DECLARATION.search(raw.replace(b"\x00", b"")):
+    if _has_xml_declaration(raw):
         raise MessageRowError("INVALID_XML")
     try:
         root = ElementTree.fromstring(raw)
@@ -144,6 +142,55 @@ def _xml_text(value: object) -> str:
             raise FieldTooLargeError("XML message field exceeds 16 MiB")
         parts.append(bounded)
     return "".join(parts)
+
+
+def _xml_encoding(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "utf-32"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if raw.startswith(b"\x00\x00\x00<"):
+        return "utf-32-be"
+    if raw.startswith(b"<\x00\x00\x00"):
+        return "utf-32-le"
+    if raw.startswith(b"\x00<\x00"):
+        return "utf-16-be"
+    if raw.startswith(b"<\x00"):
+        return "utf-16-le"
+    return "utf-8-sig"
+
+
+def _has_xml_declaration(raw: bytes) -> bool:
+    try:
+        text = raw.decode(_xml_encoding(raw), errors="strict")
+    except (LookupError, UnicodeError) as error:
+        raise MessageRowError("INVALID_XML") from error
+    position = 0
+    while True:
+        opening = text.find("<", position)
+        if opening < 0:
+            return False
+        if text.startswith("<!--", opening):
+            closing = text.find("-->", opening + 4)
+            if closing < 0:
+                return False
+            position = closing + 3
+            continue
+        if text.startswith("<![CDATA[", opening):
+            closing = text.find("]]>", opening + 9)
+            if closing < 0:
+                return False
+            position = closing + 3
+            continue
+        if text.startswith("<?", opening):
+            closing = text.find("?>", opening + 2)
+            if closing < 0:
+                return False
+            position = closing + 2
+            continue
+        if _XML_DECLARATION.match(text, opening):
+            return True
+        position = opening + 1
 
 
 def _decode_content(value: object, mode: str) -> str:
@@ -210,18 +257,21 @@ def _record(
     stored_sender_id = (
         "" if raw_sender_id is None else _bounded_text(raw_sender_id).strip()
     )
+    direction_role = adapter.message_direction(direction)
+    if direction_role is None:
+        raise MessageRowError("MISSING_SENDER")
     is_group = conversation_id.endswith("@chatroom")
     prefixed_sender_id: str | None = None
-    if is_group and mode in {"plain", "xml"}:
+    if is_group and direction_role == "incoming" and mode in {"plain", "xml"}:
         prefixed_content = _bounded_text(raw_content).replace("\r\n", "\n")
         prefixed_sender_id, raw_content = _group_sender_prefix(prefixed_content)
     content = _decode_content(raw_content, mode)
-    if is_group and mode == "zstd":
+    if is_group and direction_role == "incoming" and mode == "zstd":
         prefixed_sender_id, content = _group_sender_prefix(content)
     if content == "":
         return None
     sender_id = adapter.message_sender_id(
-        stored_sender_id, prefixed_sender_id, direction
+        stored_sender_id, prefixed_sender_id, direction_role
     )
     if sender_id is None:
         raise MessageRowError("MISSING_SENDER")

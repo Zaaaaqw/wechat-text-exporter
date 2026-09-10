@@ -400,7 +400,16 @@ def test_rejects_xml_entities_before_parsing_and_continues_same_shard(
                     49,
                     entity_xml.encode("utf-16"),
                 ),
-                _row("valid", "alice", "alice", 3, 1, 0, "after"),
+                _row(
+                    "entity-utf32",
+                    "alice",
+                    "alice",
+                    3,
+                    1,
+                    49,
+                    entity_xml.encode("utf-32"),
+                ),
+                _row("valid", "alice", "alice", 4, 1, 0, "after"),
             ]
         },
     )
@@ -423,7 +432,48 @@ def test_rejects_xml_entities_before_parsing_and_continues_same_shard(
     assert [(item.code, item.detail) for item in result.diagnostics] == [
         ("ROW_INVALID", "INVALID_XML"),
         ("ROW_INVALID", "INVALID_XML"),
+        ("ROW_INVALID", "INVALID_XML"),
     ]
+
+
+def test_xml_declaration_literals_in_cdata_and_comments_are_allowed(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "xml-literals.db"
+    _make_shard(
+        shard,
+        {
+            "Msg_aa": [
+                _row(
+                    "cdata",
+                    "alice",
+                    "alice",
+                    1,
+                    1,
+                    49,
+                    "<msg><text><![CDATA[literal <!DOCTYPE and <!ENTITY]]>"
+                    "</text></msg>",
+                ),
+                _row(
+                    "comment",
+                    "alice",
+                    "alice",
+                    2,
+                    1,
+                    49,
+                    "<msg><!-- <!DOCTYPE harmless> --><text>comment-safe</text></msg>",
+                ),
+            ]
+        },
+    )
+
+    result = iter_text_messages([shard], CONTACTS, ADAPTER)
+
+    assert [(record.message_id, record.content) for record in result.messages] == [
+        ("cdata", "literal <!DOCTYPE and <!ENTITY"),
+        ("comment", "comment-safe"),
+    ]
+    assert result.diagnostics == []
 
 
 def test_invalid_second_and_millisecond_timestamps_continue_same_shard(
@@ -488,16 +538,31 @@ def test_sender_requires_direction_evidence_and_outgoing_uses_local_account(
                     "sent",
                     direction=1,
                 ),
+                _row(
+                    "outgoing-group",
+                    "room@chatroom",
+                    "",
+                    4,
+                    1,
+                    0,
+                    "bob:\nthis is intentional text",
+                    direction=1,
+                ),
             ]
         },
     )
 
     result = iter_text_messages([shard], CONTACTS, ADAPTER)
+    records = list(result.messages)
 
     assert [
         (record.message_id, record.sender_id, record.sender_name)
-        for record in result.messages
-    ] == [("outgoing", "self", "我")]
+        for record in records
+    ] == [
+        ("outgoing", "self", "我"),
+        ("outgoing-group", "self", "我"),
+    ]
+    assert records[1].content == "bob:\nthis is intentional text"
     assert [(item.code, item.detail) for item in result.diagnostics] == [
         ("ROW_INVALID", "MISSING_SENDER"),
         ("ROW_INVALID", "MISSING_SENDER"),

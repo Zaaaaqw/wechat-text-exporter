@@ -161,23 +161,25 @@ class Wechat411363MessageAdapter:
                 return mode
         return None
 
-    def sender_id(
-        self,
-        stored_sender_id: str,
-        prefixed_sender_id: str | None,
-        direction: object,
-    ) -> str | None:
-        role = next(
+    def direction_role(self, direction: object) -> str | None:
+        return next(
             (
-                rule_role
-                for code, rule_role in self.direction_rules
+                role
+                for code, role in self.direction_rules
                 if str(code) == str(direction)
             ),
             None,
         )
-        if role == "outgoing":
+
+    def sender_id(
+        self,
+        stored_sender_id: str,
+        prefixed_sender_id: str | None,
+        direction_role: str,
+    ) -> str | None:
+        if direction_role == "outgoing":
             return self.local_account_id
-        if role != "incoming":
+        if direction_role != "incoming":
             return None
         if prefixed_sender_id and stored_sender_id:
             return (
@@ -222,14 +224,21 @@ class Wechat411363Adapter:
         self,
         stored_sender_id: str,
         prefixed_sender_id: str | None,
-        direction: object,
+        direction_role: str,
     ) -> str | None:
         return (
             None
             if self.message is None
             else self.message.sender_id(
-                stored_sender_id, prefixed_sender_id, direction
+                stored_sender_id, prefixed_sender_id, direction_role
             )
+        )
+
+    def message_direction(self, direction: object) -> str | None:
+        return (
+            None
+            if self.message is None
+            else self.message.direction_role(direction)
         )
 
 
