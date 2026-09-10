@@ -1,0 +1,156 @@
+"""Win32 read-only process-memory boundary used by :mod:`wtx.access`."""
+
+import ctypes
+import os
+from ctypes import wintypes
+
+from .access import ALLOWED_PROCESS_ACCESS, ReadableRegion
+
+
+MEM_COMMIT = 0x1000
+PAGE_NOACCESS = 0x01
+PAGE_READONLY = 0x02
+PAGE_READWRITE = 0x04
+PAGE_WRITECOPY = 0x08
+PAGE_EXECUTE_READ = 0x20
+PAGE_EXECUTE_READWRITE = 0x40
+PAGE_EXECUTE_WRITECOPY = 0x80
+PAGE_GUARD = 0x100
+STILL_ACTIVE = 259
+_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+_READABLE_PROTECTIONS = {
+    PAGE_READONLY,
+    PAGE_READWRITE,
+    PAGE_WRITECOPY,
+    PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY,
+}
+
+
+class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", wintypes.LPVOID),
+        ("AllocationBase", wintypes.LPVOID),
+        ("AllocationProtect", wintypes.DWORD),
+        ("PartitionId", wintypes.WORD),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", wintypes.DWORD),
+        ("Protect", wintypes.DWORD),
+        ("Type", wintypes.DWORD),
+    ]
+
+
+def _valid_handle(handle) -> bool:
+    return handle not in (None, 0, _INVALID_HANDLE_VALUE)
+
+
+def _configure(kernel32) -> None:
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.VirtualQueryEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPCVOID,
+        ctypes.POINTER(MEMORY_BASIC_INFORMATION),
+        ctypes.c_size_t,
+    ]
+    kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPCVOID,
+        wintypes.LPVOID,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPDWORD,
+    ]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+class WindowsReadableRegionSource:
+    def __init__(self, kernel32=None) -> None:
+        if kernel32 is None:
+            if os.name != "nt":
+                raise OSError("Windows process memory is unavailable")
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _configure(kernel32)
+        self._kernel32 = kernel32
+
+    def open_process(self, pid: int, access_mask: int):
+        if access_mask != ALLOWED_PROCESS_ACCESS:
+            raise ValueError("only read/query process access is permitted")
+        handle = self._kernel32.OpenProcess(access_mask, False, int(pid))
+        if not _valid_handle(handle):
+            raise ProcessLookupError(int(pid))
+        return WindowsReadableProcess(self._kernel32, handle)
+
+
+class WindowsReadableProcess:
+    def __init__(self, kernel32, handle) -> None:
+        self._kernel32 = kernel32
+        self._handle = handle
+
+    def readable_regions(self):
+        address = 0
+        maximum = ctypes.c_size_t(-1).value
+        while address < maximum:
+            information = MEMORY_BASIC_INFORMATION()
+            queried = self._kernel32.VirtualQueryEx(
+                self._handle,
+                ctypes.c_void_p(address),
+                ctypes.byref(information),
+                ctypes.sizeof(information),
+            )
+            if not queried:
+                break
+            base = int(information.BaseAddress or address)
+            size = int(information.RegionSize)
+            if size <= 0:
+                break
+            protection = int(information.Protect)
+            if (
+                information.State == MEM_COMMIT
+                and not protection & PAGE_GUARD
+                and (protection & 0xFF) in _READABLE_PROTECTIONS
+            ):
+                yield ReadableRegion(base, size)
+            next_address = base + size
+            if next_address <= address:
+                break
+            address = next_address
+
+    def read(self, address: int, size: int) -> bytes:
+        if size <= 0:
+            return b""
+        buffer = ctypes.create_string_buffer(size)
+        count = ctypes.c_size_t()
+        succeeded = self._kernel32.ReadProcessMemory(
+            self._handle,
+            ctypes.c_void_p(address),
+            buffer,
+            size,
+            ctypes.byref(count),
+        )
+        if not succeeded and count.value == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return buffer.raw[: count.value]
+
+    def is_alive(self) -> bool:
+        exit_code = wintypes.DWORD()
+        return bool(
+            self._kernel32.GetExitCodeProcess(
+                self._handle,
+                ctypes.byref(exit_code),
+            )
+            and exit_code.value == STILL_ACTIVE
+        )
+
+    def close(self) -> None:
+        if _valid_handle(self._handle):
+            self._kernel32.CloseHandle(self._handle)
+            self._handle = None
