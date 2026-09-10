@@ -195,6 +195,44 @@ def test_existing_valid_snapshot_is_reused_without_disk_or_copy_queries(tmp_path
     assert (destination / MANIFEST_NAME).stat().st_mtime_ns == manifest_mtime
 
 
+def test_valid_snapshot_is_reused_after_weixin_restarts_without_copying(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "db_storage"
+    _database_tree(source)
+    destination = tmp_path / "snapshot"
+    first = _service().create(_discovery(source), destination, Event())
+
+    def unexpected_copy(*_args, **_kwargs):
+        raise AssertionError("valid snapshot must not be copied again")
+
+    monkeypatch.setattr(SnapshotService, "_copy_and_hash", unexpected_copy)
+    service = SnapshotService(
+        process_names=lambda: ("Weixin.exe",),
+        disk_usage=lambda _path: (_ for _ in ()).throw(
+            AssertionError("valid snapshot must not need a disk query")
+        ),
+    )
+
+    second = service.create(_discovery(source), destination, Event())
+
+    assert second == first
+    assert not (destination / INCOMPLETE_NAME).exists()
+
+
+def test_changed_source_file_set_invalidates_existing_snapshot(tmp_path):
+    source = tmp_path / "db_storage"
+    _database_tree(source)
+    destination = tmp_path / "snapshot"
+    first = _service().create(_discovery(source), destination, Event())
+    (source / "contact" / "added.db").write_bytes(b"added")
+
+    second = _service().create(_discovery(source), destination, Event())
+
+    assert "contact/added.db" not in first.source_hashes
+    assert "contact/added.db" in second.source_hashes
+
+
 def test_invalid_existing_snapshot_is_recreated(tmp_path):
     source = tmp_path / "db_storage"
     _database_tree(source)

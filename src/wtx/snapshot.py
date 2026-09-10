@@ -51,11 +51,8 @@ class SnapshotResult:
     def __post_init__(self) -> None:
         object.__setattr__(self, "root", Path(self.root))
         object.__setattr__(self, "files", tuple(Path(item) for item in self.files))
-        object.__setattr__(
-            self,
-            "source_hashes",
-            MappingProxyType(dict(self.source_hashes)),
-        )
+        hashes = MappingProxyType(dict(self.source_hashes))
+        object.__setattr__(self, "source_hashes", hashes)
 
 
 class SnapshotService:
@@ -113,10 +110,10 @@ class SnapshotService:
         destination_root = Path(destination).resolve()
         self._check_cancelled(cancel)
         self._validate_destination(source_root, destination_root)
-        self._ensure_wechat_exited()
         reused = self._load_valid_snapshot(destination_root, source_root, cancel)
         if reused is not None:
             return reused
+        self._ensure_wechat_exited()
         sources = self.enumerate_files(source_root)
         if not sources:
             raise SnapshotError("NO_DATABASES", str(source_root))
@@ -278,6 +275,9 @@ class SnapshotService:
                 hashes[relative] = digest
                 copied.append(target)
             if tuple(hashes) != tuple(sorted(hashes)):
+                return None
+            self._check_cancelled(cancel)
+            if not _source_paths_match(source, tuple(source / path for path in hashes)):
                 return None
             return SnapshotResult(destination, tuple(copied), hashes)
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
