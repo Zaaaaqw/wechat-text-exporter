@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+import zstandard
+
+from wtx.contacts import Contact, ContactDirectory, GroupMember
+from wtx.domain import ConversationType
+from wtx.messages import MAX_DECOMPRESSED_BYTES, iter_text_messages
+from wtx.schema import DatabaseRole, TableAdapter, Wechat411363Adapter
+
+
+MESSAGE_PROFILE = TableAdapter(
+    DatabaseRole.MESSAGES,
+    (
+        ("message_id", "msg_id"),
+        ("conversation_id", "talker"),
+        ("sender_id", "sender"),
+        ("sent_at", "create_time"),
+        ("message_type", "type"),
+        ("message_subtype", "subtype"),
+        ("content", "body"),
+    ),
+)
+ADAPTER = Wechat411363Adapter(
+    (MESSAGE_PROFILE,),
+    message_rules=(("1", "0", "plain"), ("1", "49", "xml"), ("1", "100", "zstd")),
+)
+CONTACTS = ContactDirectory.build(
+    (
+        Contact("alice", "艾丽丝"),
+        Contact("bob", "鲍勃"),
+        Contact("room@chatroom", "项目群"),
+    ),
+    (GroupMember("room@chatroom", "bob", "群内小鲍"),),
+)
+
+
+def _make_shard(path: Path, tables: dict[str, list[tuple[object, ...]]]) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        for table, rows in tables.items():
+            connection.execute(
+                f'CREATE TABLE "{table}" ('
+                "msg_id TEXT, talker TEXT, sender TEXT, create_time INTEGER, "
+                "type INTEGER, subtype INTEGER, body BLOB)"
+            )
+            connection.executemany(
+                f'INSERT INTO "{table}" VALUES (?, ?, ?, ?, ?, ?, ?)', rows
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _row(
+    message_id: str,
+    conversation_id: str,
+    sender_id: str,
+    timestamp: int,
+    message_type: int,
+    subtype: int,
+    content: object,
+) -> tuple[object, ...]:
+    return (
+        message_id,
+        conversation_id,
+        sender_id,
+        timestamp,
+        message_type,
+        subtype,
+        content,
+    )
+
+
+def test_parses_all_message_tables_and_skips_invalid_rows_and_corrupt_shard(
+    tmp_path: Path,
+) -> None:
+    shard_a = tmp_path / "message_0.db"
+    shard_b = tmp_path / "message_1.db"
+    shard_c = tmp_path / "message_2.db"
+    corrupt = tmp_path / "message_bad.db"
+    compressed = zstandard.ZstdCompressor().compress("压缩正文".encode())
+    _make_shard(
+        shard_a,
+        {
+            "Msg_0a": [
+                _row("m1", "alice", "alice", 1_700_000_000, 1, 0, " 你好\r\n世界 "),
+                _row(
+                    "m2",
+                    "room@chatroom",
+                    "",
+                    1_700_000_001_000,
+                    1,
+                    0,
+                    "bob:\n群聊正文",
+                ),
+                _row("image", "alice", "alice", 1_700_000_002, 3, 0, "image"),
+            ],
+            "Msg_0b": [
+                _row(
+                    "m3",
+                    "alice",
+                    "alice",
+                    1_700_000_003,
+                    1,
+                    49,
+                    "<msg><text>XML 正文</text></msg>",
+                ),
+                _row("empty", "alice", "alice", 1_700_000_004, 1, 0, ""),
+            ],
+        },
+    )
+    _make_shard(
+        shard_b,
+        {
+            "Msg_1a": [
+                _row("m4", "alice", "alice", 1_700_000_005, 1, 100, compressed),
+                _row("m5", "alice", "alice", 1_700_000_006, 1, 0, "😀🎉"),
+                _row("m1", "alice", "alice", 1_700_000_000, 1, 0, "duplicate"),
+            ]
+        },
+    )
+    _make_shard(
+        shard_c,
+        {
+            "NotAMessageTable": [
+                _row("decoy", "alice", "alice", 1_700_000_007, 1, 0, "decoy")
+            ],
+            "Msg_2f": [
+                _row("m6", "unknown", "unknown", 1_700_000_008, 1, 0, "UTF-8: 雪"),
+            ],
+        },
+    )
+    corrupt.write_bytes(b"not sqlite")
+
+    result = iter_text_messages(
+        [corrupt, shard_c, shard_b, shard_a], CONTACTS, ADAPTER
+    )
+    records = list(result.messages)
+
+    assert [record.message_id for record in records] == [
+        "m1",
+        "m2",
+        "m3",
+        "m4",
+        "m5",
+        "m6",
+    ]
+    assert records[0].content == " 你好\n世界 "
+    assert records[0].conversation_name == "艾丽丝"
+    assert records[0].conversation_type is ConversationType.DIRECT
+    assert records[1].content == "群聊正文"
+    assert records[1].sender_id == "bob"
+    assert records[1].sender_name == "群内小鲍"
+    assert records[1].conversation_name == "项目群"
+    assert records[1].conversation_type is ConversationType.GROUP
+    assert records[2].content == "XML 正文"
+    assert records[3].content == "压缩正文"
+    assert records[4].content == "😀🎉"
+    assert records[5].sender_name == "unknown"
+    assert all(record.sent_at.isoformat().endswith("+08:00") for record in records)
+    assert int(records[1].sent_at.timestamp()) == 1_700_000_001
+    assert [(item.relative_path, item.code) for item in result.diagnostics] == [
+        ("message_bad.db", "SHARD_UNREADABLE")
+    ]
+
+
+def test_diagnostics_are_populated_as_lazy_iterator_advances(tmp_path: Path) -> None:
+    corrupt = tmp_path / "bad.db"
+    good = tmp_path / "good.db"
+    corrupt.write_bytes(b"broken")
+    _make_shard(good, {"Msg_ab": [_row("ok", "alice", "alice", 1, 1, 0, "ok")]})
+
+    result = iter_text_messages([corrupt, good], CONTACTS, ADAPTER)
+    assert result.diagnostics == []
+    assert [record.message_id for record in result.messages] == ["ok"]
+    assert len(result.diagnostics) == 1
+
+
+def test_oversized_decompressed_field_isolated_to_its_shard(tmp_path: Path) -> None:
+    oversized = tmp_path / "oversized.db"
+    good = tmp_path / "good.db"
+    compressed = zstandard.ZstdCompressor().compress(
+        b"x" * (MAX_DECOMPRESSED_BYTES + 1)
+    )
+    _make_shard(
+        oversized,
+        {"Msg_aa": [_row("large", "alice", "alice", 1, 1, 100, compressed)]},
+    )
+    _make_shard(good, {"Msg_bb": [_row("ok", "alice", "alice", 2, 1, 0, "ok")]})
+
+    result = iter_text_messages([oversized, good], CONTACTS, ADAPTER)
+
+    assert [record.message_id for record in result.messages] == ["ok"]
+    assert [(item.relative_path, item.code) for item in result.diagnostics] == [
+        ("oversized.db", "FIELD_TOO_LARGE")
+    ]
+
+
+def test_rows_are_fetched_in_batches_of_1000(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shard = tmp_path / "batch.db"
+    _make_shard(shard, {"Msg_aa": [_row("one", "alice", "alice", 1, 1, 0, "one")]})
+    import wtx.messages as messages
+
+    original_open = messages.open_readonly_database
+    fetch_sizes: list[int] = []
+
+    class CursorProxy:
+        def __init__(self, cursor: sqlite3.Cursor):
+            self.cursor = cursor
+
+        def fetchmany(self, size: int):
+            fetch_sizes.append(size)
+            return self.cursor.fetchmany(size)
+
+        def fetchall(self):
+            return self.cursor.fetchall()
+
+        def close(self) -> None:
+            self.cursor.close()
+
+    class ConnectionProxy:
+        def __init__(self, connection: sqlite3.Connection):
+            self.connection = connection
+
+        def execute(self, query: str):
+            cursor = self.connection.execute(query)
+            return CursorProxy(cursor) if query.startswith("SELECT ") else cursor
+
+        def close(self) -> None:
+            self.connection.close()
+
+    monkeypatch.setattr(
+        messages,
+        "open_readonly_database",
+        lambda path: ConnectionProxy(original_open(path)),
+    )
+
+    assert list(iter_text_messages([shard], CONTACTS, ADAPTER).messages)
+    assert fetch_sizes and set(fetch_sizes) == {1000}
+
+
+def test_closing_iterator_closes_active_database_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shard = tmp_path / "close.db"
+    _make_shard(
+        shard,
+        {
+            "Msg_aa": [
+                _row("one", "alice", "alice", 1, 1, 0, "one"),
+                _row("two", "alice", "alice", 2, 1, 0, "two"),
+            ]
+        },
+    )
+    import wtx.messages as messages
+
+    original_open = messages.open_readonly_database
+    closed: list[bool] = []
+
+    class ConnectionProxy:
+        def __init__(self, connection: sqlite3.Connection):
+            self.connection = connection
+
+        def execute(self, query: str):
+            return self.connection.execute(query)
+
+        def close(self) -> None:
+            closed.append(True)
+            self.connection.close()
+
+    monkeypatch.setattr(
+        messages,
+        "open_readonly_database",
+        lambda path: ConnectionProxy(original_open(path)),
+    )
+    iterator = iter_text_messages([shard], CONTACTS, ADAPTER).messages
+    assert next(iterator).message_id == "one"
+    iterator.close()  # type: ignore[attr-defined]
+
+    assert closed == [True]
+
+
+def test_missing_message_rules_produces_adapter_diagnostic(tmp_path: Path) -> None:
+    shard = tmp_path / "missing-rules.db"
+    _make_shard(shard, {"Msg_aa": [_row("one", "alice", "alice", 1, 1, 0, "one")]})
+    unverified = Wechat411363Adapter((MESSAGE_PROFILE,))
+
+    result = iter_text_messages([shard], CONTACTS, unverified)
+
+    assert list(result.messages) == []
+    assert result.diagnostics[0].code == "ADAPTER_UNVERIFIED"

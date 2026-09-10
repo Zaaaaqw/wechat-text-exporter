@@ -110,19 +110,47 @@ class Wechat411363Adapter:
 
     tables: Tuple[TableAdapter, ...]
     real_database_verified: bool = False
+    # Synthetic rules are injected by parser tests.  The real 4.1.13.63
+    # type/subtype mapping intentionally remains empty until Task 16 verifies it.
+    message_rules: Tuple[Tuple[str, str, str], ...] = ()
     version: str = field(default="4.1.13.63", init=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tables", tuple(self.tables))
+        object.__setattr__(
+            self,
+            "message_rules",
+            tuple(tuple(item) for item in self.message_rules),
+        )
         roles = tuple(table.role for table in self.tables)
         if len(set(roles)) != len(roles):
             raise AdapterProfileError("each database role may have only one table adapter")
+        pairs: set[tuple[str, str]] = set()
+        for rule in self.message_rules:
+            if len(rule) != 3:
+                raise AdapterProfileError("message rules must contain type, subtype, and mode")
+            message_type, subtype, mode = rule
+            pair = (str(message_type), str(subtype))
+            if pair in pairs:
+                raise AdapterProfileError("message type/subtype rules must be unique")
+            if mode not in {"plain", "xml", "zstd"}:
+                raise AdapterProfileError(f"unsupported message content mode: {mode!r}")
+            pairs.add(pair)
 
     def table(self, role: DatabaseRole) -> TableAdapter:
         for table in self.tables:
             if table.role is role:
                 return table
         raise AdapterProfileError(f"adapter has no profile for role {role.value}")
+
+    def message_content_mode(self, message_type: object, subtype: object) -> str | None:
+        """Classify a row using only explicit, version-scoped adapter rules."""
+
+        pair = (str(message_type), str(subtype))
+        for rule_type, rule_subtype, mode in self.message_rules:
+            if pair == (str(rule_type), str(rule_subtype)):
+                return mode
+        return None
 
 
 def _database_uri(path: Path) -> str:
