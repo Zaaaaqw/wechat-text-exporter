@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 
 import pytest
@@ -20,7 +21,9 @@ from wtx.pipeline import (
     InvalidPhaseTransition,
     MessagePipeline,
     PipelineCancelled,
+    PipelineCleanupError,
     PipelinePhase,
+    _publication_lock,
     _windows_move_file_ex,
 )
 
@@ -520,3 +523,116 @@ def test_two_publishers_choose_first_complete_index(tmp_path: Path) -> None:
     assert len(outputs) == 2
     assert outputs[0] == outputs[1]
     MessagePipeline(tmp_path, identity())
+
+
+def test_cancel_removes_readonly_owned_partial(tmp_path: Path) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    partial = tmp_path / "messages.json.partial"
+    partial.write_text("partial", "utf-8")
+    partial.chmod(stat.S_IREAD)
+    try:
+        with pytest.raises(PipelineCancelled) as raised:
+            pipeline.normalize(
+                iter(()),
+                cancel_requested=lambda: True,
+                owned_partial_outputs=[partial],
+            )
+        assert not partial.exists()
+        assert not hasattr(raised.value, "cleanup_failures")
+    finally:
+        if partial.exists():
+            partial.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_permanent_partial_delete_failure_is_programmatically_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    partial = tmp_path / "messages.json.partial"
+    partial.write_text("partial", "utf-8")
+    real_unlink = Path.unlink
+
+    def unlink(candidate: Path, *args, **kwargs):
+        if candidate == partial:
+            raise PermissionError("blocked blocked")
+        return real_unlink(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(PipelineCancelled) as raised:
+        pipeline.normalize(
+            iter(()),
+            cancel_requested=lambda: True,
+            owned_partial_outputs=[partial],
+        )
+    assert raised.value.cleanup_failures == ("messages.json.partial",)
+    assert partial.exists()
+
+
+def test_cleanup_preserves_keyboard_interrupt_and_reports_rollback_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    real_connect = sqlite3.connect
+
+    class ConnectionProxy:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        @property
+        def in_transaction(self):
+            return self.connection.in_transaction
+
+        def execute(self, statement, parameters=()):
+            if statement == "ROLLBACK":
+                raise sqlite3.OperationalError("synthetic rollback failure")
+            return self.connection.execute(statement, parameters)
+
+        def close(self):
+            self.connection.close()
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *args, **kwargs: ConnectionProxy(real_connect(*args, **kwargs)),
+    )
+    closed = False
+
+    def interrupted():
+        nonlocal closed
+        try:
+            yield record("one")
+            raise KeyboardInterrupt("synthetic interrupt")
+        finally:
+            closed = True
+
+    with pytest.raises(KeyboardInterrupt, match="synthetic interrupt") as raised:
+        pipeline.normalize(interrupted())
+    assert closed is True
+    assert "sqlite:rollback" in raised.value.cleanup_failures
+    assert not list(tmp_path.glob(".normalized.sqlite3.*.tmp*"))
+
+
+def test_waiting_for_publication_lock_is_cancellable_and_releases_handle(
+    tmp_path: Path,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with _publication_lock(tmp_path):
+            entered.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert entered.wait(2)
+    with pytest.raises(PipelineCancelled, match="lock wait"):
+        with _publication_lock(tmp_path, lambda: True):
+            pass
+    release.set()
+    thread.join(2)
+    with _publication_lock(tmp_path):
+        pass
