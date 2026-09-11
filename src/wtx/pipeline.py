@@ -224,54 +224,221 @@ def _verified_pipeline_file(
     return True, identity
 
 
-def _delete_pipeline_file(
-    path: Path,
-    expected_identity: tuple[int | None, int | None] | None = None,
-) -> str | None:
-    """Delete a verified pipeline-owned file, returning a public residue name."""
+class _WindowsFileTime(ctypes.Structure):
+    _fields_ = (("low", ctypes.c_uint32), ("high", ctypes.c_uint32))
 
-    for _attempt in range(3):
-        exists, identity = _verified_pipeline_file(path)
-        if not exists:
-            return None
-        if identity is None or (
-            expected_identity is not None and identity != expected_identity
+
+class _WindowsHandleInformation(ctypes.Structure):
+    _fields_ = (
+        ("attributes", ctypes.c_uint32),
+        ("creation_time", _WindowsFileTime),
+        ("last_access_time", _WindowsFileTime),
+        ("last_write_time", _WindowsFileTime),
+        ("volume_serial", ctypes.c_uint32),
+        ("file_size_high", ctypes.c_uint32),
+        ("file_size_low", ctypes.c_uint32),
+        ("number_of_links", ctypes.c_uint32),
+        ("file_index_high", ctypes.c_uint32),
+        ("file_index_low", ctypes.c_uint32),
+    )
+
+
+class _WindowsDispositionInformation(ctypes.Structure):
+    _fields_ = (("delete_file", ctypes.c_int),)
+
+
+class _WindowsDispositionInformationEx(ctypes.Structure):
+    _fields_ = (("flags", ctypes.c_uint32),)
+
+
+def _windows_handle_identity(
+    information: _WindowsHandleInformation,
+) -> tuple[int, int]:
+    return information.volume_serial, (
+        information.file_index_high << 32
+    ) | information.file_index_low
+
+
+def _windows_delete_pipeline_file(
+    path: Path,
+    expected_identity: tuple[int | None, int | None] | None,
+    race_hook: Callable[[], None] | None,
+) -> str | None:
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return path.name
+    before_identity = _stat_identity(before)
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or getattr(before, "st_nlink", 0) != 1
+        or bool(getattr(before, "st_file_attributes", 0) & 0x400)
+        or (
+            expected_identity is not None
+            and before_identity != expected_identity
+        )
+    ):
+        return path.name
+
+    delete_access = 0x00010000
+    read_attributes = 0x00000080
+    share_all = 0x1 | 0x2 | 0x4
+    open_existing = 3
+    open_reparse_point = 0x00200000
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        )
+        create_file.restype = ctypes.c_void_p
+        get_information = kernel32.GetFileInformationByHandle
+        get_information.argtypes = (
+            ctypes.c_void_p,
+            ctypes.POINTER(_WindowsHandleInformation),
+        )
+        get_information.restype = ctypes.c_int
+        set_information = kernel32.SetFileInformationByHandle
+        set_information.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        )
+        set_information.restype = ctypes.c_int
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (ctypes.c_void_p,)
+        close_handle.restype = ctypes.c_int
+        handle = create_file(
+            str(path),
+            delete_access | read_attributes,
+            share_all,
+            None,
+            open_existing,
+            open_reparse_point,
+            None,
+        )
+    except BaseException:
+        return path.name
+    if handle in (None, ctypes.c_void_p(-1).value):
+        return path.name
+
+    marked = False
+    closed = False
+    handle_identity: tuple[int, int] | None = None
+    try:
+        information = _WindowsHandleInformation()
+        if not get_information(handle, ctypes.byref(information)):
+            return path.name
+        handle_identity = _windows_handle_identity(information)
+        if (
+            information.attributes & (0x10 | 0x400)
+            or information.number_of_links != 1
+            or handle_identity != before_identity
+            or (
+                expected_identity is not None
+                and handle_identity != expected_identity
+            )
         ):
             return path.name
-        try:
-            path.unlink()
-            return None
-        except FileNotFoundError:
-            return None
-        except PermissionError:
-            exists, current_identity = _verified_pipeline_file(path)
-            if (
-                not exists
-                or current_identity is None
-                or current_identity != identity
-                or (
-                    expected_identity is not None
-                    and current_identity != expected_identity
+        if race_hook is not None:
+            race_hook()
+
+        disposition_ex = _WindowsDispositionInformationEx(0x1 | 0x2 | 0x10)
+        marked = bool(
+            set_information(
+                handle,
+                21,  # FileDispositionInfoEx
+                ctypes.byref(disposition_ex),
+                ctypes.sizeof(disposition_ex),
+            )
+        )
+        if not marked:
+            # Legacy disposition cannot safely clear a read-only attribute with
+            # this DELETE|FILE_READ_ATTRIBUTES handle. Leave a named residue.
+            if not information.attributes & 0x1:
+                disposition = _WindowsDispositionInformation(1)
+                marked = bool(
+                    set_information(
+                        handle,
+                        4,  # FileDispositionInfo
+                        ctypes.byref(disposition),
+                        ctypes.sizeof(disposition),
+                    )
                 )
-            ):
-                return None if not exists else path.name
-            try:
-                os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
-            except OSError:
-                pass
-        except OSError:
-            pass
+    except BaseException:
+        return path.name
+    finally:
         try:
-            time.sleep(0.01)
-        except OSError:
-            return path.name
+            closed = bool(close_handle(handle))
+        except BaseException:
+            closed = False
+
+    if not marked or not closed:
+        return path.name
     try:
-        path.lstat()
+        os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError:
         return path.name
     return path.name
+
+
+def _quarantine_delete_pipeline_file(
+    path: Path,
+    expected_identity: tuple[int | None, int | None] | None,
+    race_hook: Callable[[], None] | None,
+) -> str | None:
+    exists, identity = _verified_pipeline_file(path)
+    if not exists:
+        return None
+    if identity is None or (
+        expected_identity is not None and identity != expected_identity
+    ):
+        return path.name
+    if race_hook is not None:
+        race_hook()
+    quarantine = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.delete"
+    )
+    try:
+        os.rename(path, quarantine)
+    except OSError:
+        return path.name
+    moved, moved_identity = _verified_pipeline_file(quarantine)
+    if not moved or moved_identity != identity:
+        if moved and not path.exists():
+            try:
+                os.rename(quarantine, path)
+            except OSError:
+                pass
+        return path.name
+    try:
+        quarantine.unlink()
+    except OSError:
+        return path.name
+    return path.name if path.exists() else None
+
+
+def _delete_pipeline_file(
+    path: Path,
+    expected_identity: tuple[int | None, int | None] | None = None,
+    race_hook: Callable[[], None] | None = None,
+) -> str | None:
+    """Delete only the object verified by identity, never a path replacement."""
+
+    if os.name == "nt":
+        return _windows_delete_pipeline_file(path, expected_identity, race_hook)
+    return _quarantine_delete_pipeline_file(path, expected_identity, race_hook)
 
 
 def _sha256_file(path: Path) -> str:

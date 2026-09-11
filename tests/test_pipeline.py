@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
@@ -578,14 +579,16 @@ def test_permanent_partial_delete_failure_is_programmatically_reported(
     pipeline = prepared_pipeline(tmp_path)
     partial = tmp_path / "messages.json.partial"
     partial.write_text("partial", "utf-8")
-    real_unlink = Path.unlink
-
-    def unlink(candidate: Path, *args, **kwargs):
-        if candidate == partial:
-            raise PermissionError("blocked blocked")
-        return real_unlink(candidate, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", unlink)
+    real_delete = pipeline_module._delete_pipeline_file
+    monkeypatch.setattr(
+        pipeline_module,
+        "_delete_pipeline_file",
+        lambda candidate, *args, **kwargs: (
+            candidate.name
+            if candidate == partial
+            else real_delete(candidate, *args, **kwargs)
+        ),
+    )
     with pytest.raises(PipelineCancelled) as raised:
         pipeline.normalize(
             iter(()),
@@ -1061,39 +1064,78 @@ def test_cancel_after_publication_starts_completes_index_checkpoint_pair(
     MessagePipeline(tmp_path, identity())
 
 
-def test_delete_helper_contains_chmod_sleep_and_final_lstat_failures(
+@pytest.mark.skipif(os.name != "nt", reason="Windows API failure regression")
+def test_windows_delete_api_load_failure_returns_residue_without_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "messages.json.partial"
-    target.write_text("partial", "utf-8")
+    original = b"partial stays exact"
+    target.write_bytes(original)
     monkeypatch.setattr(
-        Path,
-        "unlink",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("private")),
-    )
-    monkeypatch.setattr(
-        os,
-        "chmod",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("private")),
-    )
-    monkeypatch.setattr(
-        pipeline_module.time,
-        "sleep",
-        lambda _seconds: (_ for _ in ()).throw(OSError("private")),
+        pipeline_module.ctypes,
+        "WinDLL",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("private path")),
     )
     assert pipeline_module._delete_pipeline_file(target) == target.name
+    assert target.read_bytes() == original
 
-    monkeypatch.setattr(pipeline_module, "_is_reparse", lambda _path: False)
-    monkeypatch.setattr(pipeline_module.time, "sleep", lambda _seconds: None)
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy API regression")
+def test_windows_delete_falls_back_to_legacy_on_same_verified_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "messages.json.partial"
+    original = b"partial stays when stub does not delete"
+    target.write_bytes(original)
+    identity = pipeline_module._stat_identity(os.lstat(target))
+    information_classes: list[int] = []
+
+    class Function:
+        def __init__(self, implementation):
+            self.implementation = implementation
+
+        def __call__(self, *args):
+            return self.implementation(*args)
+
+    def get_information(_handle, pointer) -> int:
+        information = ctypes.cast(
+            pointer,
+            ctypes.POINTER(pipeline_module._WindowsHandleInformation),
+        ).contents
+        information.attributes = 0x80
+        information.volume_serial = identity[0]
+        information.number_of_links = 1
+        information.file_index_high = identity[1] >> 32
+        information.file_index_low = identity[1] & 0xFFFFFFFF
+        return 1
+
+    def set_information(_handle, information_class, _pointer, _size) -> int:
+        information_classes.append(information_class)
+        return int(information_class == 4)
+
+    class Kernel32:
+        CreateFileW = Function(lambda *_args: 123)
+        GetFileInformationByHandle = Function(get_information)
+        SetFileInformationByHandle = Function(set_information)
+        CloseHandle = Function(lambda _handle: 1)
+
     monkeypatch.setattr(
-        Path,
-        "lstat",
-        lambda _path: (_ for _ in ()).throw(PermissionError("private")),
+        pipeline_module.ctypes,
+        "WinDLL",
+        lambda *_args, **_kwargs: Kernel32(),
     )
+
     assert pipeline_module._delete_pipeline_file(target) == target.name
+    assert information_classes == [21, 4]
+    assert target.read_bytes() == original
+
+    Kernel32.CreateFileW = Function(lambda *_args: ctypes.c_void_p(-1).value)
+    assert pipeline_module._delete_pipeline_file(target) == target.name
+    assert target.read_bytes() == original
 
 
-def test_delete_helper_rejects_check_then_open_replacement(
+@pytest.mark.skipif(os.name == "nt", reason="POSIX quarantine regression")
+def test_posix_delete_helper_rejects_check_then_rename_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "messages.json.partial"
@@ -1101,21 +1143,69 @@ def test_delete_helper_rejects_check_then_open_replacement(
     target.write_bytes(b"owned partial")
     replacement_bytes = b"external replacement"
     replacement.write_bytes(replacement_bytes)
-    real_open = os.open
+    real_rename = os.rename
     swapped = False
 
-    def swap_before_open(path, flags, *args, **kwargs):
+    def swap_before_rename(source, destination, *args, **kwargs):
         nonlocal swapped
-        if Path(path) == target and not swapped:
+        if Path(source) == target and not swapped:
             swapped = True
             target.unlink()
             replacement.replace(target)
-        return real_open(path, flags, *args, **kwargs)
+        return real_rename(source, destination, *args, **kwargs)
 
-    monkeypatch.setattr(os, "open", swap_before_open)
-    assert pipeline_module._delete_pipeline_file(target) == target.name
+    monkeypatch.setattr(os, "rename", swap_before_rename)
+    assert pipeline_module._quarantine_delete_pipeline_file(
+        target, None, None
+    ) == target.name
     assert swapped is True
     assert target.read_bytes() == replacement_bytes
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows handle deletion regression")
+def test_handle_delete_race_preserves_replacement_at_original_path(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "messages.json.partial"
+    detached = tmp_path / "detached-original.partial"
+    replacement = tmp_path / "external-replacement.bin"
+    target.write_bytes(b"owned stale partial")
+    replacement_bytes = b"replacement must remain"
+    replacement.write_bytes(replacement_bytes)
+
+    def swap_after_handle_validation() -> None:
+        target.replace(detached)
+        replacement.replace(target)
+
+    residue = pipeline_module._delete_pipeline_file(
+        target,
+        race_hook=swap_after_handle_validation,
+    )
+
+    assert residue == target.name
+    assert target.read_bytes() == replacement_bytes
+    assert not detached.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows handle deletion regression")
+def test_windows_handle_delete_avoids_path_unlink_and_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "messages.json.partial"
+    target.write_bytes(b"owned stale partial")
+    monkeypatch.setattr(
+        Path,
+        "unlink",
+        lambda *_args, **_kwargs: pytest.fail("path unlink used on Windows"),
+    )
+    monkeypatch.setattr(
+        os,
+        "chmod",
+        lambda *_args, **_kwargs: pytest.fail("path chmod used on Windows"),
+    )
+
+    assert pipeline_module._delete_pipeline_file(target) is None
+    assert not target.exists()
 
 
 def test_cleanup_attempts_every_resource_after_independent_failures(
