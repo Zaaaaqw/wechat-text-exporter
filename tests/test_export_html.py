@@ -185,9 +185,12 @@ def test_executable_script_passes_node_check_and_initializes_with_dom_stub(
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node is unavailable")
-    _, parser, _ = parse_archive(
-        export_html(StreamingIndex([record("id", "正文")]), tmp_path, {})
-    )
+    rows = [
+        record("greek", "ΟΣ"),
+        record("german", "Straße"),
+        record("cjk", "中文😀"),
+    ]
+    _, parser, _ = parse_archive(export_html(StreamingIndex(rows), tmp_path, {}))
     executable = next(
         script["data"]
         for script in parser.scripts
@@ -204,7 +207,11 @@ def test_executable_script_passes_node_check_and_initializes_with_dom_stub(
     )
     assert checked.returncode == 0, checked.stderr
 
-    data = next(script["data"] for script in parser.scripts if script.get("id") == "archive-data")
+    data = next(
+        script["data"]
+        for script in parser.scripts
+        if script.get("id") == "archive-data"
+    )
     harness = f"""
 class Element {{
   constructor(id) {{
@@ -232,8 +239,18 @@ const document={{
     started_path.write_text(
         harness
         + executable
-        + "\nif(elements.get('message-list').children.length!==1) process.exit(3);\n"
-        + "if(!elements.get('result-status').textContent.includes('1 条消息')) process.exit(4);\n",
+        + "\nfunction assertCount(term,count) {\n"
+        + "  elements.get('keyword-filter').value=term;\n"
+        + "  elements.get('keyword-filter').listeners.input();\n"
+        + "  if(elements.get('message-list').children.length!==count) "
+        + "throw new Error('search failed: '+term);\n}\n"
+        + "if(elements.get('message-list').children.length!==3) "
+        + "throw new Error('initial render failed');\n"
+        + "if(caseFold('ΟΣ')!==caseFold('οσ')) throw new Error('sigma fold failed');\n"
+        + "if(caseFold('Straße')!==caseFold('STRASSE')) throw new Error('eszett fold failed');\n"
+        + "assertCount('οσ',1);\n"
+        + "assertCount('STRASSE',1);\n"
+        + "assertCount('中文😀',1);\n",
         "utf-8",
     )
     started = subprocess.run(

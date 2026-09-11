@@ -92,6 +92,11 @@ function appendText(parent,tag,className,value){{
   return node;
 }}
 
+function caseFold(value){{
+  return String(value).normalize("NFKC").toLowerCase()
+    .replace(/[ßẞ]/g,"ss").replace(/ς/g,"σ");
+}}
+
 function fillConversations(){{
   const seen=new Map();
   for(const item of records){{
@@ -107,9 +112,9 @@ function fillConversations(){{
 }}
 
 function matches(item){{
-  const wanted=keyword.value.trim().toLocaleLowerCase();
+  const wanted=caseFold(keyword.value.trim());
   const day=item.sent_at.slice(0,10);
-  const searchable=(item.content+"\\n"+item.conversation_name+"\\n"+item.sender_name).toLocaleLowerCase();
+  const searchable=caseFold(item.content+"\\n"+item.conversation_name+"\\n"+item.sender_name);
   const conversationKey=JSON.stringify([item.conversation_type,item.conversation_id]);
   return (!conversation.value || conversationKey===conversation.value)
     && (!wanted || searchable.includes(wanted))
