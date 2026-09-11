@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import json
 import os
@@ -713,3 +714,369 @@ def test_lstat_cleanup_failure_preserves_interrupt_and_cleans_other_partials(
         name.startswith(".normalized.sqlite3.")
         for name in raised.value.cleanup_failures
     )
+
+
+@pytest.mark.parametrize("cancel_on_call", [2, 3])
+def test_publication_lock_checks_cancel_at_each_acquisition_boundary(
+    tmp_path: Path, cancel_on_call: int
+) -> None:
+    checks = 0
+
+    def cancelled() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks == cancel_on_call
+
+    with pytest.raises(PipelineCancelled, match="lock wait"):
+        with _publication_lock(tmp_path, cancelled):
+            pytest.fail("cancelled lock entered its critical section")
+
+    with _publication_lock(tmp_path):
+        pass
+
+
+def test_publication_lock_wait_checks_cancel_after_thread_contention(
+    tmp_path: Path,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with _publication_lock(tmp_path):
+            entered.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert entered.wait(2)
+    checks = 0
+
+    def cancelled() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks > 1
+
+    try:
+        with pytest.raises(PipelineCancelled, match="lock wait"):
+            with _publication_lock(tmp_path, cancelled):
+                pytest.fail("contended cancelled lock entered its critical section")
+    finally:
+        release.set()
+        thread.join(2)
+    assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("failure", ["open", "seek", "write", "flush", "fsync"])
+def test_lock_initialization_errors_are_stable_path_free_and_close_handles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    lock_path = tmp_path / ".pipeline.lock"
+    private_detail = r"D:\private-account\lock"
+    real_open = Path.open
+    real_fsync = os.fsync
+    closed: list[bool] = []
+
+    class HandleProxy:
+        def __init__(self, handle) -> None:
+            self.handle = handle
+
+        def seek(self, *args):
+            if failure == "seek":
+                raise OSError(private_detail)
+            return self.handle.seek(*args)
+
+        def write(self, value):
+            if failure == "write":
+                raise OSError(private_detail)
+            return self.handle.write(value)
+
+        def flush(self):
+            if failure == "flush":
+                raise OSError(private_detail)
+            return self.handle.flush()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def close(self):
+            self.handle.close()
+            closed.append(True)
+
+    def open_lock(path: Path, *args, **kwargs):
+        if path == lock_path and failure == "open":
+            raise PermissionError(private_detail)
+        handle = real_open(path, *args, **kwargs)
+        return HandleProxy(handle) if path == lock_path else handle
+
+    def fsync(descriptor: int) -> None:
+        if failure == "fsync":
+            raise OSError(private_detail)
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(Path, "open", open_lock)
+    monkeypatch.setattr(os, "fsync", fsync)
+    expected = "lock open failed" if failure == "open" else "lock initialization failed"
+    with pytest.raises(pipeline_module.PipelineError, match=expected) as raised:
+        with _publication_lock(tmp_path):
+            pass
+    assert private_detail not in str(raised.value)
+    assert closed == ([] if failure == "open" else [True])
+
+    monkeypatch.undo()
+    with _publication_lock(tmp_path):
+        pass
+
+
+@pytest.mark.parametrize("reparse_result", [True, PermissionError("private path")])
+def test_lock_reparse_failures_are_stable_and_do_not_poison_future_locks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reparse_result: bool | PermissionError,
+) -> None:
+    def inspect(_path: Path) -> bool:
+        if isinstance(reparse_result, BaseException):
+            raise reparse_result
+        return reparse_result
+
+    monkeypatch.setattr(pipeline_module, "_is_reparse", inspect)
+    expected = "reparse point" if reparse_result is True else "inspection failed"
+    with pytest.raises(pipeline_module.PipelineError, match=expected) as raised:
+        with _publication_lock(tmp_path):
+            pass
+    assert "private path" not in str(raised.value)
+
+    monkeypatch.undo()
+    with _publication_lock(tmp_path):
+        pass
+
+
+def test_noncontention_locking_error_and_wait_error_are_stable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import msvcrt
+
+    real_locking = msvcrt.locking
+    real_sleep = pipeline_module.time.sleep
+
+    def invalid_lock(_descriptor: int, mode: int, _size: int) -> None:
+        if mode == msvcrt.LK_NBLCK:
+            raise OSError(errno.EIO, r"D:\private-account\lock")
+        raise AssertionError("unlock must not run after failed acquisition")
+
+    monkeypatch.setattr(msvcrt, "locking", invalid_lock)
+    with pytest.raises(
+        pipeline_module.PipelineError, match="lock acquisition failed"
+    ) as raised:
+        with _publication_lock(tmp_path):
+            pass
+    assert "private-account" not in str(raised.value)
+
+    def busy_lock(_descriptor: int, mode: int, _size: int) -> None:
+        if mode == msvcrt.LK_NBLCK:
+            raise OSError(errno.EACCES, "busy")
+        raise AssertionError("unlock must not run after failed acquisition")
+
+    monkeypatch.setattr(msvcrt, "locking", busy_lock)
+    monkeypatch.setattr(
+        pipeline_module.time,
+        "sleep",
+        lambda _seconds: (_ for _ in ()).throw(OSError("private wait detail")),
+    )
+    with pytest.raises(
+        pipeline_module.PipelineError, match="lock wait failed"
+    ) as raised:
+        with _publication_lock(tmp_path):
+            pass
+    assert "private wait detail" not in str(raised.value)
+
+    monkeypatch.setattr(msvcrt, "locking", real_locking)
+    monkeypatch.setattr(pipeline_module.time, "sleep", real_sleep)
+    with _publication_lock(tmp_path):
+        pass
+
+
+def test_unlock_and_handle_close_errors_do_not_leak_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import msvcrt
+
+    real_locking = msvcrt.locking
+    real_open = Path.open
+    real_handle = None
+
+    class CloseErrorProxy:
+        def __init__(self, handle) -> None:
+            self.handle = handle
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def close(self):
+            self.handle.close()
+            raise OSError("synthetic close error")
+
+    def open_lock(path: Path, *args, **kwargs):
+        nonlocal real_handle
+        handle = real_open(path, *args, **kwargs)
+        if path == tmp_path / ".pipeline.lock":
+            real_handle = handle
+            return CloseErrorProxy(handle)
+        return handle
+
+    def fail_unlock(descriptor: int, mode: int, size: int) -> None:
+        if mode == msvcrt.LK_UNLCK:
+            raise OSError(errno.EIO, "synthetic unlock error")
+        real_locking(descriptor, mode, size)
+
+    monkeypatch.setattr(Path, "open", open_lock)
+    monkeypatch.setattr(msvcrt, "locking", fail_unlock)
+    with _publication_lock(tmp_path):
+        pass
+    assert real_handle is not None and real_handle.closed
+
+    monkeypatch.undo()
+    with _publication_lock(tmp_path):
+        pass
+
+
+def test_cancel_after_publication_starts_completes_index_checkpoint_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    real_replace = pipeline_module._atomic_replace
+    publication_started = False
+
+    def replace(source: Path, destination: Path) -> None:
+        nonlocal publication_started
+        real_replace(source, destination)
+        if destination == pipeline.index_path:
+            publication_started = True
+
+    monkeypatch.setattr(pipeline_module, "_atomic_replace", replace)
+    index = pipeline.normalize(
+        iter([record("published")]),
+        cancel_requested=lambda: publication_started,
+    )
+    try:
+        assert [item.message_id for item in index.iter_messages()] == ["published"]
+    finally:
+        index.close()
+    assert pipeline.phase is PipelinePhase.PARSED
+    MessagePipeline(tmp_path, identity())
+
+
+def test_delete_helper_contains_chmod_sleep_and_final_lstat_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "messages.json.partial"
+    target.write_text("partial", "utf-8")
+    monkeypatch.setattr(
+        Path,
+        "unlink",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("private")),
+    )
+    monkeypatch.setattr(
+        os,
+        "chmod",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("private")),
+    )
+    monkeypatch.setattr(
+        pipeline_module.time,
+        "sleep",
+        lambda _seconds: (_ for _ in ()).throw(OSError("private")),
+    )
+    assert pipeline_module._delete_pipeline_file(target) == target.name
+
+    monkeypatch.setattr(pipeline_module, "_is_reparse", lambda _path: False)
+    monkeypatch.setattr(pipeline_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda _path: (_ for _ in ()).throw(PermissionError("private")),
+    )
+    assert pipeline_module._delete_pipeline_file(target) == target.name
+
+
+def test_cleanup_attempts_every_resource_after_independent_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    temporary = tmp_path / ".normalized.sqlite3.synthetic.tmp"
+    partials = (
+        tmp_path / "messages.json.partial",
+        tmp_path / "messages.csv.partial",
+    )
+    attempted: list[str] = []
+
+    class BrokenConnection:
+        in_transaction = True
+
+        def execute(self, statement: str) -> None:
+            attempted.append(statement)
+            raise RuntimeError("rollback failed")
+
+        def close(self) -> None:
+            attempted.append("close")
+            raise RuntimeError("close failed")
+
+    class BrokenIterator:
+        def close(self) -> None:
+            attempted.append("iterator")
+            raise RuntimeError("iterator failed")
+
+    def remove_temporary(path: Path | None) -> tuple[str, ...]:
+        attempted.append("temporary")
+        raise RuntimeError("temporary failed")
+
+    def remove_owned(paths: tuple[Path, ...]) -> tuple[str, ...]:
+        attempted.append(paths[0].name)
+        raise RuntimeError("partial failed")
+
+    monkeypatch.setattr(pipeline, "_remove_temporary_index", remove_temporary)
+    monkeypatch.setattr(pipeline, "_remove_owned", remove_owned)
+    failures = pipeline._cleanup_failed_build(
+        BrokenConnection(), temporary, partials, BrokenIterator()
+    )
+    assert attempted == [
+        "ROLLBACK",
+        "close",
+        "iterator",
+        "temporary",
+        "messages.json.partial",
+        "messages.csv.partial",
+    ]
+    assert failures == (
+        "sqlite:rollback",
+        "sqlite:close",
+        "iterator:close",
+        temporary.name,
+        temporary.name + "-journal",
+        "messages.json.partial",
+        "messages.csv.partial",
+    )
+
+
+def test_cleanup_helpers_contain_unexpected_resource_exceptions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    temporary = tmp_path / ".normalized.sqlite3.synthetic.tmp"
+    partial = tmp_path / "messages.json.partial"
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "_delete_pipeline_file",
+        lambda _path: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    assert pipeline._remove_temporary_index(temporary) == (
+        temporary.name,
+        temporary.name + "-journal",
+    )
+    assert pipeline._remove_owned((partial,)) == (partial.name,)
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "_owned_path",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("private")),
+    )
+    assert pipeline._remove_owned((partial,)) == (partial.name,)
