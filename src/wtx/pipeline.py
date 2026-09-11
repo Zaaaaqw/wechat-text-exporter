@@ -8,7 +8,6 @@ from enum import Enum
 from contextlib import contextmanager
 import ctypes
 import errno
-import errno
 import hashlib
 import json
 import os
@@ -17,7 +16,6 @@ import sqlite3
 import stat
 import tempfile
 import threading
-import time
 import time
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
 import unicodedata
@@ -170,7 +168,11 @@ def _delete_pipeline_file(path: Path) -> str | None:
     """Delete a verified pipeline-owned file, returning a public residue name."""
 
     for _attempt in range(3):
-        if _is_reparse(path):
+        try:
+            reparse = _is_reparse(path)
+        except OSError:
+            return path.name
+        if reparse:
             return path.name
         try:
             path.unlink()
@@ -184,11 +186,16 @@ def _delete_pipeline_file(path: Path) -> str | None:
                 pass
         except OSError:
             pass
-        time.sleep(0.01)
+        try:
+            time.sleep(0.01)
+        except OSError:
+            return path.name
     try:
         path.lstat()
     except FileNotFoundError:
         return None
+    except OSError:
+        return path.name
     return path.name
 
 
@@ -251,28 +258,39 @@ def _publication_lock(
 ) -> Iterator[None]:
     cancelled = cancel_requested or (lambda: False)
     lock_path = root / _LOCK_NAME
-    if _is_reparse(lock_path):
+    try:
+        reparse = _is_reparse(lock_path)
+    except OSError as error:
+        raise PipelineError("pipeline lock inspection failed") from error
+    if reparse:
         raise PipelineError("pipeline lock is a reparse point")
     key = os.path.normcase(str(root))
     with _THREAD_LOCKS_GUARD:
         thread_lock = _THREAD_LOCKS.setdefault(key, threading.Lock())
     thread_acquired = False
     try:
+        if cancelled():
+            raise PipelineCancelled("pipeline lock wait cancelled")
         while not thread_lock.acquire(timeout=0.05):
             if cancelled():
                 raise PipelineCancelled("pipeline lock wait cancelled")
         thread_acquired = True
+        if cancelled():
+            raise PipelineCancelled("pipeline lock wait cancelled")
         try:
             handle = lock_path.open("a+b")
         except OSError as error:
             raise PipelineError("pipeline lock open failed") from error
         acquired = False
         try:
-            if handle.seek(0, os.SEEK_END) == 0:
-                handle.write(b"\0")
-                handle.flush()
-                os.fsync(handle.fileno())
-            handle.seek(0)
+            try:
+                if handle.seek(0, os.SEEK_END) == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                handle.seek(0)
+            except OSError as error:
+                raise PipelineError("pipeline lock initialization failed") from error
             if os.name == "nt":
                 import msvcrt
 
@@ -287,7 +305,12 @@ def _publication_lock(
                             ) from error
                         if cancelled():
                             raise PipelineCancelled("pipeline lock wait cancelled")
-                        time.sleep(0.05)
+                        try:
+                            time.sleep(0.05)
+                        except OSError as sleep_error:
+                            raise PipelineError(
+                                "pipeline lock wait failed"
+                            ) from sleep_error
             else:
                 import fcntl
 
@@ -304,8 +327,15 @@ def _publication_lock(
                             ) from error
                         if cancelled():
                             raise PipelineCancelled("pipeline lock wait cancelled")
-                        time.sleep(0.05)
+                        try:
+                            time.sleep(0.05)
+                        except OSError as sleep_error:
+                            raise PipelineError(
+                                "pipeline lock wait failed"
+                            ) from sleep_error
             acquired = True
+            if cancelled():
+                raise PipelineCancelled("pipeline lock wait cancelled")
             yield
         finally:
             if acquired:
@@ -677,8 +707,11 @@ class MessagePipeline:
                 cancel_requested=cancel_requested,
                 owned_partial_outputs=owned_partial_outputs,
             )
-        except BaseException:
-            self._close_iterator(iterator, suppress=True)
+        except BaseException as error:
+            if not getattr(error, "_wtx_iterator_cleanup_attempted", False):
+                close_failures = self._try_close_iterator(iterator)
+                if close_failures:
+                    self._attach_cleanup_diagnostics(error, close_failures)
             raise
         try:
             self._close_iterator(iterator, suppress=False)
@@ -795,6 +828,8 @@ class MessagePipeline:
                     return NormalizedIndex(self.index_path, published)
                 if current.phase is not PipelinePhase.DECODED:
                     raise CheckpointError("pipeline phase changed during normalization")
+                if cancelled():
+                    raise PipelineCancelled("normalization cancelled before publication")
                 # Detach an older published identity before replacing its bytes.
                 if current.index_sha256 is not None:
                     self._write_checkpoint(_Checkpoint(PipelinePhase.DECODED))
@@ -804,7 +839,13 @@ class MessagePipeline:
                 verified = self._validated_connection(checkpoint)
                 return NormalizedIndex(self.index_path, verified, committed_batches)
         except BaseException as error:
-            failures = self._cleanup_failed_build(connection, temporary_index, owned)
+            failures = self._cleanup_failed_build(
+                connection, temporary_index, owned, iterator
+            )
+            try:
+                setattr(error, "_wtx_iterator_cleanup_attempted", True)
+            except BaseException:
+                pass
             if failures:
                 self._attach_cleanup_diagnostics(error, failures)
             raise
@@ -820,11 +861,23 @@ class MessagePipeline:
             if not suppress:
                 raise PipelineError("message iterator close failed") from error
 
+    @staticmethod
+    def _try_close_iterator(iterator: Iterator[MessageRecord]) -> tuple[str, ...]:
+        close = getattr(iterator, "close", None)
+        if close is None:
+            return ()
+        try:
+            close()
+        except BaseException:
+            return ("iterator:close",)
+        return ()
+
     def _cleanup_failed_build(
         self,
         connection: sqlite3.Connection | None,
         temporary_index: Path | None,
         owned: Sequence[Path],
+        iterator: Iterator[MessageRecord],
     ) -> tuple[str, ...]:
         failures: list[str] = []
         if connection is not None:
@@ -837,8 +890,19 @@ class MessagePipeline:
                 connection.close()
             except BaseException:
                 failures.append("sqlite:close")
-        failures.extend(self._remove_temporary_index(temporary_index))
-        failures.extend(self._remove_owned(owned))
+        failures.extend(self._try_close_iterator(iterator))
+        try:
+            failures.extend(self._remove_temporary_index(temporary_index))
+        except BaseException:
+            if temporary_index is not None:
+                failures.extend(
+                    (temporary_index.name, temporary_index.name + "-journal")
+                )
+        for path in owned:
+            try:
+                failures.extend(self._remove_owned((path,)))
+            except BaseException:
+                failures.append(path.name)
         return tuple(dict.fromkeys(failures))
 
     @staticmethod
@@ -863,7 +927,10 @@ class MessagePipeline:
             return ()
         failures: list[str] = []
         for owned_path in (path, Path(str(path) + "-journal")):
-            residue = _delete_pipeline_file(owned_path)
+            try:
+                residue = _delete_pipeline_file(owned_path)
+            except BaseException:
+                residue = owned_path.name
             if residue is not None:
                 failures.append(residue)
         return tuple(failures)
@@ -876,7 +943,10 @@ class MessagePipeline:
             except (OSError, ValueError):
                 failures.append(path.name)
                 continue
-            residue = _delete_pipeline_file(verified)
+            try:
+                residue = _delete_pipeline_file(verified)
+            except BaseException:
+                residue = path.name
             if residue is not None:
                 failures.append(residue)
         return tuple(failures)

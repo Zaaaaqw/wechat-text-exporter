@@ -636,3 +636,80 @@ def test_waiting_for_publication_lock_is_cancellable_and_releases_handle(
     thread.join(2)
     with _publication_lock(tmp_path):
         pass
+
+
+def test_immediate_lock_cancel_does_not_enter_critical_section(tmp_path: Path) -> None:
+    entered = False
+    with pytest.raises(PipelineCancelled, match="lock wait"):
+        with _publication_lock(tmp_path, lambda: True):
+            entered = True
+    assert entered is False
+    with _publication_lock(tmp_path):
+        pass
+
+
+def test_cancel_after_temp_validation_does_not_publish_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    validated = False
+    real_validate = pipeline_module._validate_index
+
+    def validate(*args, **kwargs):
+        nonlocal validated
+        result = real_validate(*args, **kwargs)
+        if Path(args[0]).name.startswith(".normalized.sqlite3."):
+            validated = True
+        return result
+
+    monkeypatch.setattr(pipeline_module, "_validate_index", validate)
+    with pytest.raises(PipelineCancelled):
+        pipeline.normalize(iter([record("not-published")]), cancel_requested=lambda: validated)
+    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))
+    assert checkpoint["phase"] == "DECODED"
+    assert not (tmp_path / "normalized.sqlite3").exists()
+
+
+def test_lock_initialization_fsync_error_is_stable_and_releases_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("disk")))
+    with pytest.raises(pipeline_module.PipelineError, match="lock initialization failed"):
+        with _publication_lock(tmp_path):
+            pass
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    with _publication_lock(tmp_path):
+        pass
+
+
+def test_lstat_cleanup_failure_preserves_interrupt_and_cleans_other_partials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    first = tmp_path / "messages.json.partial"
+    second = tmp_path / "messages.csv.partial"
+    first.write_text("one", "utf-8")
+    second.write_text("two", "utf-8")
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        candidate = Path(path)
+        if candidate.name.startswith(".normalized.sqlite3."):
+            raise PermissionError("synthetic lstat failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    def interrupted():
+        yield record("one")
+        raise KeyboardInterrupt("preserve me")
+
+    with pytest.raises(KeyboardInterrupt, match="preserve me") as raised:
+        pipeline.normalize(interrupted(), owned_partial_outputs=[first, second])
+    assert not first.exists()
+    assert not second.exists()
+    assert any(
+        name.startswith(".normalized.sqlite3.")
+        for name in raised.value.cleanup_failures
+    )
