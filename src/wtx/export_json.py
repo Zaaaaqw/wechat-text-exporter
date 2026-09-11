@@ -24,7 +24,13 @@ def export_json(
 
     def write(target, records, cancelled) -> None:
         target.write('{"metadata":')
-        json.dump(metadata, target, ensure_ascii=False, separators=(",", ":"))
+        json.dump(
+            metadata,
+            target,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
         target.write(',"messages":[')
         first = True
         for record in records:
@@ -36,6 +42,7 @@ def export_json(
                 record_mapping(record),
                 target,
                 ensure_ascii=False,
+                allow_nan=False,
                 separators=(",", ":"),
             )
             first = False

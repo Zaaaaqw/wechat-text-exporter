@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta, timezone
 import os
 from pathlib import Path
+import stat
 from typing import Callable, Iterator, TextIO
 
 from .domain import MessageRecord
@@ -16,6 +17,7 @@ from .pipeline import (
     _is_reparse,
     _owned_path,
     _publication_lock,
+    _verified_pipeline_file,
 )
 
 
@@ -96,6 +98,34 @@ def _close_iterator(iterator: Iterator[MessageRecord]) -> None:
         close()
 
 
+def _owned_partial_identity(
+    target: TextIO, path: Path
+) -> tuple[int | None, int | None]:
+    try:
+        opened = os.fstat(target.fileno())
+        linked = os.lstat(path)
+    except OSError:
+        raise ExportError("partial identity inspection failed") from None
+    opened_identity = (
+        getattr(opened, "st_dev", None),
+        getattr(opened, "st_ino", None),
+    )
+    linked_identity = (
+        getattr(linked, "st_dev", None),
+        getattr(linked, "st_ino", None),
+    )
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(linked.st_mode)
+        or getattr(opened, "st_nlink", 0) != 1
+        or getattr(linked, "st_nlink", 0) != 1
+        or bool(getattr(linked, "st_file_attributes", 0) & 0x400)
+        or opened_identity != linked_identity
+    ):
+        raise ExportError("partial identity invalid")
+    return opened_identity
+
+
 def publish_text_export(
     index: NormalizedIndex,
     output_root: Path | str,
@@ -113,16 +143,16 @@ def publish_text_export(
     root, partial, complete = _output_paths(output_root, suffix)
     cancelled = cancel_requested or (lambda: False)
     partial_owned = False
+    partial_identity: tuple[int | None, int | None] | None = None
     try:
         with _publication_lock(root, cancelled):
             if partial.exists():
-                residue = _delete_pipeline_file(partial)
-                if residue is not None:
-                    raise ExportError(f"{suffix.upper()} partial cleanup failed")
+                raise ExportError(f"{suffix.upper()} partial already exists")
 
             iterator: Iterator[MessageRecord] | None = None
             try:
                 with partial.open("x", encoding=encoding, newline=newline) as target:
+                    partial_identity = _owned_partial_identity(target, partial)
                     partial_owned = True
                     iterator = iter(index.iter_messages())
                     try:
@@ -144,6 +174,11 @@ def publish_text_export(
                     os.fsync(target.fileno())
                     if cancelled():
                         raise PipelineCancelled(f"{suffix.upper()} export cancelled")
+                exists, published_identity = _verified_pipeline_file(partial)
+                if not exists or published_identity != partial_identity:
+                    raise ExportError(f"{suffix.upper()} partial identity changed")
+                if cancelled():
+                    raise PipelineCancelled(f"{suffix.upper()} export cancelled")
                 _atomic_replace(partial, complete)
                 partial_owned = False
                 return complete
@@ -157,7 +192,7 @@ def publish_text_export(
         cleanup_failure: str | None = None
         if partial_owned:
             try:
-                cleanup_failure = _delete_pipeline_file(partial)
+                cleanup_failure = _delete_pipeline_file(partial, partial_identity)
             except BaseException:
                 cleanup_failure = partial.name
 

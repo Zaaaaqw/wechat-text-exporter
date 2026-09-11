@@ -15,7 +15,9 @@ _FORMULA_TRIGGERS = frozenset("=+-@")
 
 
 def _looks_like_formula(value: str) -> bool:
-    candidate = value.lstrip(" \t")
+    if value.startswith(("\t", "\r", "\n")):
+        return True
+    candidate = value.lstrip(" \t\r\n")
     return bool(candidate) and candidate[0] in _FORMULA_TRIGGERS
 
 

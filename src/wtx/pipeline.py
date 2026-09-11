@@ -164,15 +164,79 @@ def _owned_path(root: Path, value: Path | str) -> Path:
     return absolute
 
 
-def _delete_pipeline_file(path: Path) -> str | None:
+def _stat_identity(info: os.stat_result) -> tuple[int | None, int | None]:
+    return getattr(info, "st_dev", None), getattr(info, "st_ino", None)
+
+
+def _verified_pipeline_file(
+    path: Path,
+) -> tuple[bool, tuple[int | None, int | None] | None]:
+    """Return existence and verified regular single-link identity."""
+
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, None
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or getattr(before, "st_nlink", 0) != 1
+        or bool(getattr(before, "st_file_attributes", 0) & 0x400)
+    ):
+        return True, None
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOINHERIT", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return True, None
+    opened: os.stat_result | None = None
+    after: os.stat_result | None = None
+    try:
+        opened = os.fstat(descriptor)
+        after = os.lstat(path)
+    except OSError:
+        pass
+    try:
+        os.close(descriptor)
+    except OSError:
+        return True, None
+    if opened is None or after is None:
+        return True, None
+    identity = _stat_identity(opened)
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(after.st_mode)
+        or getattr(opened, "st_nlink", 0) != 1
+        or getattr(after, "st_nlink", 0) != 1
+        or bool(getattr(after, "st_file_attributes", 0) & 0x400)
+        or identity != _stat_identity(before)
+        or identity != _stat_identity(after)
+    ):
+        return True, None
+    return True, identity
+
+
+def _delete_pipeline_file(
+    path: Path,
+    expected_identity: tuple[int | None, int | None] | None = None,
+) -> str | None:
     """Delete a verified pipeline-owned file, returning a public residue name."""
 
     for _attempt in range(3):
-        try:
-            reparse = _is_reparse(path)
-        except OSError:
-            return path.name
-        if reparse:
+        exists, identity = _verified_pipeline_file(path)
+        if not exists:
+            return None
+        if identity is None or (
+            expected_identity is not None and identity != expected_identity
+        ):
             return path.name
         try:
             path.unlink()
@@ -180,6 +244,17 @@ def _delete_pipeline_file(path: Path) -> str | None:
         except FileNotFoundError:
             return None
         except PermissionError:
+            exists, current_identity = _verified_pipeline_file(path)
+            if (
+                not exists
+                or current_identity is None
+                or current_identity != identity
+                or (
+                    expected_identity is not None
+                    and current_identity != expected_identity
+                )
+            ):
+                return None if not exists else path.name
             try:
                 os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
             except OSError:
@@ -253,7 +328,7 @@ def _atomic_replace(source: Path, destination: Path) -> None:
 
 
 def _lock_identity(info: os.stat_result) -> tuple[int | None, int | None]:
-    return getattr(info, "st_dev", None), getattr(info, "st_ino", None)
+    return _stat_identity(info)
 
 
 def _lock_path_stat(

@@ -545,6 +545,33 @@ def test_cancel_removes_readonly_owned_partial(tmp_path: Path) -> None:
             partial.chmod(stat.S_IWRITE | stat.S_IREAD)
 
 
+def test_cancel_refuses_hardlinked_owned_partial_without_touching_victim(
+    tmp_path: Path,
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    victim = tmp_path / "external-victim.bin"
+    victim_bytes = b"external bytes"
+    victim.write_bytes(victim_bytes)
+    partial = tmp_path / "messages.json.partial"
+    os.link(victim, partial)
+    os.chmod(victim, stat.S_IREAD)
+    original_mode = stat.S_IMODE(victim.stat().st_mode)
+    try:
+        with pytest.raises(PipelineCancelled) as raised:
+            pipeline.normalize(
+                iter(()),
+                cancel_requested=lambda: True,
+                owned_partial_outputs=[partial],
+            )
+        assert raised.value.cleanup_failures == ("messages.json.partial",)
+        assert victim.read_bytes() == victim_bytes
+        assert partial.read_bytes() == victim_bytes
+        assert stat.S_IMODE(victim.stat().st_mode) == original_mode
+        assert victim.stat().st_nlink == 2
+    finally:
+        os.chmod(victim, stat.S_IREAD | stat.S_IWRITE)
+
+
 def test_permanent_partial_delete_failure_is_programmatically_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1064,6 +1091,31 @@ def test_delete_helper_contains_chmod_sleep_and_final_lstat_failures(
         lambda _path: (_ for _ in ()).throw(PermissionError("private")),
     )
     assert pipeline_module._delete_pipeline_file(target) == target.name
+
+
+def test_delete_helper_rejects_check_then_open_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "messages.json.partial"
+    replacement = tmp_path / "external-replacement.bin"
+    target.write_bytes(b"owned partial")
+    replacement_bytes = b"external replacement"
+    replacement.write_bytes(replacement_bytes)
+    real_open = os.open
+    swapped = False
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == target and not swapped:
+            swapped = True
+            target.unlink()
+            replacement.replace(target)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_before_open)
+    assert pipeline_module._delete_pipeline_file(target) == target.name
+    assert swapped is True
+    assert target.read_bytes() == replacement_bytes
 
 
 def test_cleanup_attempts_every_resource_after_independent_failures(

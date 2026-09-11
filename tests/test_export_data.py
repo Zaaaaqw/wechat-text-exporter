@@ -3,7 +3,9 @@ from __future__ import annotations
 import csv
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
+import stat
 import threading
 
 import pytest
@@ -135,7 +137,11 @@ def test_streamed_csv_and_json_round_trip_identical_records(tmp_path: Path) -> N
         "@cmd",
         " =1+1",
         "\t+1",
+        "\tSUM(A1:A2)",
+        "\r=1+1",
+        "\n@cmd",
         " \t-1",
+        " \t\r\n =1+1",
         "'already literal",
         "'=literal-looking text",
     ],
@@ -148,6 +154,18 @@ def test_csv_neutralizes_formula_triggers_and_restores_exact_text(
         raw = next(csv.DictReader(source))["content"]
 
     assert raw.startswith("'")
+    assert restore_csv_value(raw) == value
+
+
+def test_csv_preserves_safe_multiline_text_without_formula_marker(
+    tmp_path: Path,
+) -> None:
+    value = "ordinary first line\r\n=second line is text"
+    path = export_csv(StreamingIndex([record("id", value)]), tmp_path)
+    with path.open("r", encoding="utf-8-sig", newline="") as source:
+        raw = next(csv.DictReader(source))["content"]
+
+    assert not raw.startswith("'")
     assert restore_csv_value(raw) == value
 
 
@@ -246,15 +264,14 @@ def test_success_atomically_replaces_previous_complete_files(tmp_path: Path) -> 
     assert not list(tmp_path.glob("*.partial"))
 
 
-def test_stale_owned_partial_is_replaced_on_success(tmp_path: Path) -> None:
+def test_unknown_preexisting_partial_is_preserved_and_rejected(tmp_path: Path) -> None:
     partial = tmp_path / "messages.csv.partial"
     partial.write_text("stale private data", "utf-8")
 
-    export_csv(StreamingIndex([record("fresh", "fresh body")]), tmp_path)
+    with pytest.raises(RuntimeError, match="partial already exists"):
+        export_csv(StreamingIndex([record("fresh", "fresh body")]), tmp_path)
 
-    assert not partial.exists()
-    _, rows = read_csv(tmp_path / "messages.csv")
-    assert rows[0]["message_id"] == "fresh"
+    assert partial.read_text("utf-8") == "stale private data"
 
 
 def test_cancel_while_waiting_does_not_delete_another_publishers_partial(
@@ -361,3 +378,63 @@ def test_cancel_set_by_export_fsync_never_replaces_old_complete(
 
     assert complete.read_text("utf-8") == "old complete"
     assert not (tmp_path / f"messages.{kind}.partial").exists()
+
+
+@pytest.mark.parametrize("kind", ["csv", "json"])
+def test_preexisting_hardlinked_partial_is_rejected_without_touching_victim(
+    tmp_path: Path, kind: str
+) -> None:
+    victim = tmp_path / "external-victim.txt"
+    victim_bytes = b"external mode and bytes must stay unchanged"
+    victim.write_bytes(victim_bytes)
+    partial = tmp_path / f"messages.{kind}.partial"
+    os.link(victim, partial)
+    os.chmod(victim, stat.S_IREAD)
+    original_mode = stat.S_IMODE(victim.stat().st_mode)
+    try:
+        with pytest.raises(RuntimeError, match="partial already exists"):
+            if kind == "csv":
+                export_csv(StreamingIndex([record("id", "body")]), tmp_path)
+            else:
+                export_json(StreamingIndex([record("id", "body")]), tmp_path, {})
+
+        assert victim.read_bytes() == victim_bytes
+        assert partial.read_bytes() == victim_bytes
+        assert stat.S_IMODE(victim.stat().st_mode) == original_mode
+        assert victim.stat().st_nlink == 2
+    finally:
+        os.chmod(victim, stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_rejects_nonfinite_metadata_and_preserves_old_complete(
+    tmp_path: Path, value: float
+) -> None:
+    complete = tmp_path / "messages.json"
+    complete.write_text("old complete", "utf-8")
+
+    with pytest.raises(RuntimeError, match="JSON export failed"):
+        export_json(
+            StreamingIndex([record("id", "body")]),
+            tmp_path,
+            {"nonfinite": value},
+        )
+
+    assert complete.read_text("utf-8") == "old complete"
+    assert not (tmp_path / "messages.json.partial").exists()
+
+
+def test_every_json_dump_disallows_nonfinite_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[object] = []
+    real_dump = json.dump
+
+    def checked_dump(value, target, **kwargs):
+        assert kwargs["allow_nan"] is False
+        calls.append(value)
+        return real_dump(value, target, **kwargs)
+
+    monkeypatch.setattr("wtx.export_json.json.dump", checked_dump)
+    export_json(StreamingIndex([record("id", "body")]), tmp_path, {"ok": 1})
+    assert len(calls) == 2
