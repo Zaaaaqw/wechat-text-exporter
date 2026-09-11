@@ -5,6 +5,8 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 import pytest
 
@@ -175,6 +177,72 @@ def test_semantic_accessible_filters_keyboard_pagination_and_noscript(
     assert PAGE_SIZE == 500
     assert ".slice(start,start+PAGE_SIZE)" in source
     assert re.search(r"<noscript>.*1.*</noscript>", source, re.DOTALL)
+
+
+def test_executable_script_passes_node_check_and_initializes_with_dom_stub(
+    tmp_path: Path,
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is unavailable")
+    _, parser, _ = parse_archive(
+        export_html(StreamingIndex([record("id", "正文")]), tmp_path, {})
+    )
+    executable = next(
+        script["data"]
+        for script in parser.scripts
+        if script.get("type") != "application/json"
+    )
+    script_path = tmp_path / "archive-script.js"
+    script_path.write_text(executable, "utf-8")
+
+    checked = subprocess.run(
+        [node, "--check", str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert checked.returncode == 0, checked.stderr
+
+    data = next(script["data"] for script in parser.scripts if script.get("id") == "archive-data")
+    harness = f"""
+class Element {{
+  constructor(id) {{
+    this.id=id; this.value=""; this.textContent=""; this.children=[];
+    this.listeners={{}}; this.disabled=false; this.className=""; this.dateTime="";
+  }}
+  appendChild(node) {{ this.children.push(node); return node; }}
+  replaceChildren(...nodes) {{ this.children=nodes; }}
+  addEventListener(name, callback) {{ this.listeners[name]=callback; }}
+  focus() {{}}
+}}
+const ids={json.dumps([
+    "archive-data", "conversation-filter", "keyword-filter", "date-from",
+    "date-to", "message-list", "result-status", "page-status",
+    "previous-page", "next-page",
+])};
+const elements=new Map(ids.map(id=>[id,new Element(id)]));
+elements.get("archive-data").textContent={json.dumps(data)};
+const document={{
+  getElementById(id) {{ return elements.get(id); }},
+  createElement(tag) {{ return new Element(tag); }}
+}};
+"""
+    started_path = tmp_path / "archive-startup.js"
+    started_path.write_text(
+        harness
+        + executable
+        + "\nif(elements.get('message-list').children.length!==1) process.exit(3);\n"
+        + "if(!elements.get('result-status').textContent.includes('1 条消息')) process.exit(4);\n",
+        "utf-8",
+    )
+    started = subprocess.run(
+        [node, str(started_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
 
 
 def test_cancel_preserves_old_complete_closes_iterator_and_removes_partial(

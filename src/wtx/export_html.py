@@ -109,7 +109,7 @@ function fillConversations(){{
 function matches(item){{
   const wanted=keyword.value.trim().toLocaleLowerCase();
   const day=item.sent_at.slice(0,10);
-  const searchable=(item.content+"\n"+item.conversation_name+"\n"+item.sender_name).toLocaleLowerCase();
+  const searchable=(item.content+"\\n"+item.conversation_name+"\\n"+item.sender_name).toLocaleLowerCase();
   const conversationKey=JSON.stringify([item.conversation_type,item.conversation_id]);
   return (!conversation.value || conversationKey===conversation.value)
     && (!wanted || searchable.includes(wanted))
