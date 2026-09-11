@@ -270,6 +270,17 @@ def test_regular_single_link_stale_partial_is_removed_before_retry(
     partial = tmp_path / "messages.csv.partial"
     partial.write_text("stale private data", "utf-8")
 
+    if os.name != "nt":
+        with pytest.raises(RuntimeError, match="stale partial cleanup failed") as raised:
+            export_csv(StreamingIndex([record("fresh", "fresh body")]), tmp_path)
+        residue = raised.value.cleanup_failures
+        assert len(residue) == 1
+        assert residue[0].startswith(f".{partial.name}.")
+        assert (tmp_path / residue[0]).read_text("utf-8") == "stale private data"
+        assert not partial.exists()
+        assert not (tmp_path / "messages.csv").exists()
+        return
+
     export_csv(StreamingIndex([record("fresh", "fresh body")]), tmp_path)
 
     assert not partial.exists()

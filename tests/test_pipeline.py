@@ -540,7 +540,13 @@ def test_cancel_removes_readonly_owned_partial(tmp_path: Path) -> None:
                 owned_partial_outputs=[partial],
             )
         assert not partial.exists()
-        assert not hasattr(raised.value, "cleanup_failures")
+        if os.name == "nt":
+            assert not hasattr(raised.value, "cleanup_failures")
+        else:
+            residue = raised.value.cleanup_failures
+            assert len(residue) == 1
+            assert residue[0].startswith(f".{partial.name}.")
+            assert (tmp_path / residue[0]).read_text("utf-8") == "partial"
     finally:
         if partial.exists():
             partial.chmod(stat.S_IWRITE | stat.S_IREAD)
@@ -1134,8 +1140,52 @@ def test_windows_delete_falls_back_to_legacy_on_same_verified_handle(
     assert target.read_bytes() == original
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX quarantine regression")
-def test_posix_delete_helper_rejects_check_then_rename_replacement(
+def test_quarantine_delete_retains_verified_object_as_precise_residue(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "messages.json.partial"
+    original = b"verified stale partial"
+    target.write_bytes(original)
+
+    residue = pipeline_module._quarantine_delete_pipeline_file(
+        target, None, None
+    )
+
+    assert residue is not None
+    assert residue != target.name
+    assert residue.startswith(f".{target.name}.")
+    assert residue.endswith(".delete")
+    assert not target.exists()
+    assert (tmp_path / residue).read_bytes() == original
+
+
+def test_quarantine_delete_race_preserves_replacement_and_original(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "messages.json.partial"
+    detached = tmp_path / "detached-original.partial"
+    replacement = tmp_path / "external-replacement.bin"
+    original_bytes = b"verified stale partial"
+    replacement_bytes = b"replacement must remain"
+    target.write_bytes(original_bytes)
+    replacement.write_bytes(replacement_bytes)
+
+    def swap_after_quarantine_validation() -> None:
+        quarantine = next(tmp_path.glob(f".{target.name}.*.delete"))
+        quarantine.replace(detached)
+        replacement.replace(quarantine)
+
+    residue = pipeline_module._quarantine_delete_pipeline_file(
+        target, None, swap_after_quarantine_validation
+    )
+
+    assert residue is not None
+    assert not target.exists()
+    assert detached.read_bytes() == original_bytes
+    assert (tmp_path / residue).read_bytes() == replacement_bytes
+
+
+def test_quarantine_delete_rejects_check_then_rename_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "messages.json.partial"
@@ -1155,11 +1205,13 @@ def test_posix_delete_helper_rejects_check_then_rename_replacement(
         return real_rename(source, destination, *args, **kwargs)
 
     monkeypatch.setattr(os, "rename", swap_before_rename)
-    assert pipeline_module._quarantine_delete_pipeline_file(
+    residue = pipeline_module._quarantine_delete_pipeline_file(
         target, None, None
-    ) == target.name
+    )
     assert swapped is True
-    assert target.read_bytes() == replacement_bytes
+    assert residue is not None
+    assert not target.exists()
+    assert (tmp_path / residue).read_bytes() == replacement_bytes
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows handle deletion regression")

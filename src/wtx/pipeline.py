@@ -405,8 +405,6 @@ def _quarantine_delete_pipeline_file(
         expected_identity is not None and identity != expected_identity
     ):
         return path.name
-    if race_hook is not None:
-        race_hook()
     quarantine = path.with_name(
         f".{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.delete"
     )
@@ -415,18 +413,14 @@ def _quarantine_delete_pipeline_file(
     except OSError:
         return path.name
     moved, moved_identity = _verified_pipeline_file(quarantine)
+    if race_hook is not None:
+        race_hook()
+    # POSIX has no portable pathname-free equivalent of Windows disposition by
+    # handle. Keep even a verified object quarantined: deleting its name after
+    # closing the verification fd would recreate the same TOCTOU window.
     if not moved or moved_identity != identity:
-        if moved and not path.exists():
-            try:
-                os.rename(quarantine, path)
-            except OSError:
-                pass
-        return path.name
-    try:
-        quarantine.unlink()
-    except OSError:
-        return path.name
-    return path.name if path.exists() else None
+        return quarantine.name
+    return quarantine.name
 
 
 def _delete_pipeline_file(
