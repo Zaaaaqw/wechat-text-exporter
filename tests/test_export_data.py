@@ -324,3 +324,40 @@ def test_flush_and_fsync_happen_before_atomic_publication(
     # The lock may also fsync through the shared os module; final export fsync
     # must nevertheless precede the one atomic replacement.
     assert events[-2:] == ["fsync", "replace"]
+
+
+@pytest.mark.parametrize("kind", ["csv", "json"])
+def test_cancel_set_by_export_fsync_never_replaces_old_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # Existing valid lock avoids conflating its one-time initialization fsync
+    # with the final export-file fsync under test.
+    (tmp_path / ".pipeline.lock").write_bytes(b"\0")
+    complete = tmp_path / f"messages.{kind}"
+    complete.write_text("old complete", "utf-8")
+    cancel = False
+    real_fsync = export_common_module.os.fsync
+
+    def fsync(descriptor: int) -> None:
+        nonlocal cancel
+        real_fsync(descriptor)
+        cancel = True
+
+    monkeypatch.setattr(export_common_module.os, "fsync", fsync)
+    with pytest.raises(PipelineCancelled):
+        if kind == "csv":
+            export_csv(
+                StreamingIndex([record("new", "new body")]),
+                tmp_path,
+                cancel_requested=lambda: cancel,
+            )
+        else:
+            export_json(
+                StreamingIndex([record("new", "new body")]),
+                tmp_path,
+                {},
+                cancel_requested=lambda: cancel,
+            )
+
+    assert complete.read_text("utf-8") == "old complete"
+    assert not (tmp_path / f"messages.{kind}.partial").exists()

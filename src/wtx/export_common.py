@@ -142,6 +142,8 @@ def publish_text_export(
                         raise PipelineCancelled(f"{suffix.upper()} export cancelled")
                     target.flush()
                     os.fsync(target.fileno())
+                    if cancelled():
+                        raise PipelineCancelled(f"{suffix.upper()} export cancelled")
                 _atomic_replace(partial, complete)
                 partial_owned = False
                 return complete

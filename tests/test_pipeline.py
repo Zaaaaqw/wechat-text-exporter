@@ -766,61 +766,72 @@ def test_publication_lock_wait_checks_cancel_after_thread_contention(
     assert not thread.is_alive()
 
 
-@pytest.mark.parametrize("failure", ["open", "seek", "write", "flush", "fsync"])
+@pytest.mark.parametrize("failure", ["open", "fstat", "seek", "write", "fsync"])
 def test_lock_initialization_errors_are_stable_path_free_and_close_handles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     lock_path = tmp_path / ".pipeline.lock"
     private_detail = r"D:\private-account\lock"
-    real_open = Path.open
+    real_open = os.open
+    real_fstat = os.fstat
+    real_lseek = os.lseek
+    real_write = os.write
     real_fsync = os.fsync
-    closed: list[bool] = []
+    real_close = os.close
+    opened: list[int] = []
+    closed: list[int] = []
 
-    class HandleProxy:
-        def __init__(self, handle) -> None:
-            self.handle = handle
-
-        def seek(self, *args):
-            if failure == "seek":
-                raise OSError(private_detail)
-            return self.handle.seek(*args)
-
-        def write(self, value):
-            if failure == "write":
-                raise OSError(private_detail)
-            return self.handle.write(value)
-
-        def flush(self):
-            if failure == "flush":
-                raise OSError(private_detail)
-            return self.handle.flush()
-
-        def fileno(self):
-            return self.handle.fileno()
-
-        def close(self):
-            self.handle.close()
-            closed.append(True)
-
-    def open_lock(path: Path, *args, **kwargs):
-        if path == lock_path and failure == "open":
+    def open_lock(path, flags, *args, **kwargs):
+        if Path(path) == lock_path and failure == "open":
             raise PermissionError(private_detail)
-        handle = real_open(path, *args, **kwargs)
-        return HandleProxy(handle) if path == lock_path else handle
+        descriptor = real_open(path, flags, *args, **kwargs)
+        if Path(path) == lock_path:
+            opened.append(descriptor)
+        return descriptor
+
+    def fstat(descriptor: int):
+        if failure == "fstat" and descriptor in opened:
+            raise OSError(private_detail)
+        return real_fstat(descriptor)
+
+    def lseek(descriptor: int, offset: int, origin: int) -> int:
+        if failure == "seek" and descriptor in opened:
+            raise OSError(private_detail)
+        return real_lseek(descriptor, offset, origin)
+
+    def write(descriptor: int, value: bytes) -> int:
+        if failure == "write" and descriptor in opened:
+            raise OSError(private_detail)
+        return real_write(descriptor, value)
 
     def fsync(descriptor: int) -> None:
-        if failure == "fsync":
+        if failure == "fsync" and descriptor in opened:
             raise OSError(private_detail)
         real_fsync(descriptor)
 
-    monkeypatch.setattr(Path, "open", open_lock)
+    def close(descriptor: int) -> None:
+        real_close(descriptor)
+        if descriptor in opened:
+            closed.append(descriptor)
+
+    monkeypatch.setattr(os, "open", open_lock)
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "lseek", lseek)
+    monkeypatch.setattr(os, "write", write)
     monkeypatch.setattr(os, "fsync", fsync)
-    expected = "lock open failed" if failure == "open" else "lock initialization failed"
+    monkeypatch.setattr(os, "close", close)
+    expected = {
+        "open": "lock open failed",
+        "fstat": "lock identity inspection failed",
+        "seek": "lock initialization failed",
+        "write": "lock initialization failed",
+        "fsync": "lock initialization failed",
+    }[failure]
     with pytest.raises(pipeline_module.PipelineError, match=expected) as raised:
         with _publication_lock(tmp_path):
             pass
     assert private_detail not in str(raised.value)
-    assert closed == ([] if failure == "open" else [True])
+    assert closed == ([] if failure == "open" else opened)
 
     monkeypatch.undo()
     with _publication_lock(tmp_path):
@@ -901,42 +912,100 @@ def test_unlock_and_handle_close_errors_do_not_leak_resources(
     import msvcrt
 
     real_locking = msvcrt.locking
-    real_open = Path.open
-    real_handle = None
+    real_open = os.open
+    real_close = os.close
+    lock_descriptor = None
 
-    class CloseErrorProxy:
-        def __init__(self, handle) -> None:
-            self.handle = handle
+    def open_lock(path, flags, *args, **kwargs):
+        nonlocal lock_descriptor
+        descriptor = real_open(path, flags, *args, **kwargs)
+        if Path(path) == tmp_path / ".pipeline.lock":
+            lock_descriptor = descriptor
+        return descriptor
 
-        def __getattr__(self, name):
-            return getattr(self.handle, name)
-
-        def close(self):
-            self.handle.close()
+    def close_with_error(descriptor: int) -> None:
+        real_close(descriptor)
+        if descriptor == lock_descriptor:
             raise OSError("synthetic close error")
-
-    def open_lock(path: Path, *args, **kwargs):
-        nonlocal real_handle
-        handle = real_open(path, *args, **kwargs)
-        if path == tmp_path / ".pipeline.lock":
-            real_handle = handle
-            return CloseErrorProxy(handle)
-        return handle
 
     def fail_unlock(descriptor: int, mode: int, size: int) -> None:
         if mode == msvcrt.LK_UNLCK:
             raise OSError(errno.EIO, "synthetic unlock error")
         real_locking(descriptor, mode, size)
 
-    monkeypatch.setattr(Path, "open", open_lock)
+    monkeypatch.setattr(os, "open", open_lock)
+    monkeypatch.setattr(os, "close", close_with_error)
     monkeypatch.setattr(msvcrt, "locking", fail_unlock)
     with _publication_lock(tmp_path):
         pass
-    assert real_handle is not None and real_handle.closed
+    assert lock_descriptor is not None
+    with pytest.raises(OSError):
+        os.fstat(lock_descriptor)
 
     monkeypatch.undo()
     with _publication_lock(tmp_path):
         pass
+
+
+def test_publication_lock_rejects_hardlink_without_touching_victim(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "external-victim.bin"
+    victim_bytes = b"external bytes must stay exact"
+    victim.write_bytes(victim_bytes)
+    lock_path = tmp_path / ".pipeline.lock"
+    os.link(victim, lock_path)
+
+    with pytest.raises(pipeline_module.PipelineError, match="lock identity"):
+        with _publication_lock(tmp_path):
+            pytest.fail("hard-linked lock entered its critical section")
+
+    assert victim.read_bytes() == victim_bytes
+    assert lock_path.read_bytes() == victim_bytes
+
+
+def test_publication_lock_does_not_modify_existing_regular_lock(
+    tmp_path: Path,
+) -> None:
+    lock_path = tmp_path / ".pipeline.lock"
+    original = b"pre-existing lock bytes"
+    lock_path.write_bytes(original)
+
+    with _publication_lock(tmp_path):
+        pass
+
+    assert lock_path.read_bytes() == original
+
+
+def test_publication_lock_rejects_check_then_open_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / ".pipeline.lock"
+    replacement = tmp_path / "replacement.lock"
+    lock_path.write_bytes(b"original lock")
+    replacement.write_bytes(b"replacement lock")
+    real_open = os.open
+    swapped = False
+
+    def swap_before_existing_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if (
+            Path(path) == lock_path
+            and not swapped
+            and not flags & os.O_EXCL
+        ):
+            swapped = True
+            lock_path.unlink()
+            replacement.replace(lock_path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap_before_existing_open)
+    with pytest.raises(pipeline_module.PipelineError, match="lock identity"):
+        with _publication_lock(tmp_path):
+            pytest.fail("replaced lock entered its critical section")
+
+    assert swapped is True
+    assert lock_path.read_bytes() == b"replacement lock"
 
 
 def test_cancel_after_publication_starts_completes_index_checkpoint_pair(

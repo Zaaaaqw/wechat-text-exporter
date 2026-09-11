@@ -252,6 +252,104 @@ def _atomic_replace(source: Path, destination: Path) -> None:
         raise PipelineError("atomic replace failed") from error
 
 
+def _lock_identity(info: os.stat_result) -> tuple[int | None, int | None]:
+    return getattr(info, "st_dev", None), getattr(info, "st_ino", None)
+
+
+def _lock_path_stat(
+    lock_path: Path, *, missing_ok: bool = False
+) -> os.stat_result | None:
+    try:
+        info = os.lstat(lock_path)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise PipelineError("pipeline lock inspection failed") from None
+    except OSError:
+        raise PipelineError("pipeline lock inspection failed") from None
+    if not stat.S_ISREG(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & 0x400
+    ):
+        raise PipelineError("pipeline lock identity invalid")
+    return info
+
+
+def _validate_open_lock(
+    lock_path: Path,
+    descriptor: int,
+    before: os.stat_result | None,
+) -> None:
+    try:
+        opened = os.fstat(descriptor)
+        after = _lock_path_stat(lock_path)
+    except PipelineError:
+        raise
+    except OSError:
+        raise PipelineError("pipeline lock identity inspection failed") from None
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or getattr(opened, "st_nlink", 0) != 1
+        or after is None
+        or getattr(after, "st_nlink", 0) != 1
+        or _lock_identity(opened) != _lock_identity(after)
+        or (before is not None and _lock_identity(opened) != _lock_identity(before))
+    ):
+        raise PipelineError("pipeline lock identity invalid")
+
+
+def _open_publication_lock(lock_path: Path) -> int:
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    before = _lock_path_stat(lock_path, missing_ok=True)
+
+    if before is None:
+        try:
+            descriptor = os.open(
+                lock_path,
+                flags | nofollow | os.O_CREAT | os.O_EXCL,
+                stat.S_IREAD | stat.S_IWRITE,
+            )
+            created = True
+        except FileExistsError:
+            before = _lock_path_stat(lock_path)
+            try:
+                descriptor = os.open(lock_path, flags | nofollow)
+            except OSError:
+                raise PipelineError("pipeline lock open failed") from None
+            created = False
+        except OSError:
+            raise PipelineError("pipeline lock open failed") from None
+    else:
+        try:
+            descriptor = os.open(lock_path, flags | nofollow)
+        except OSError:
+            raise PipelineError("pipeline lock open failed") from None
+        created = False
+
+    try:
+        _validate_open_lock(lock_path, descriptor, before)
+        if created:
+            try:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                if os.write(descriptor, b"\0") != 1:
+                    raise OSError("short lock initialization")
+                os.fsync(descriptor)
+            except OSError:
+                raise PipelineError("pipeline lock initialization failed") from None
+            _validate_open_lock(lock_path, descriptor, None)
+        try:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+        except OSError:
+            raise PipelineError("pipeline lock initialization failed") from None
+        return descriptor
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
+
+
 @contextmanager
 def _publication_lock(
     root: Path, cancel_requested: Callable[[], bool] | None = None
@@ -278,25 +376,17 @@ def _publication_lock(
         if cancelled():
             raise PipelineCancelled("pipeline lock wait cancelled")
         try:
-            handle = lock_path.open("a+b")
-        except OSError as error:
-            raise PipelineError("pipeline lock open failed") from error
+            descriptor = _open_publication_lock(lock_path)
+        except PipelineError:
+            raise
         acquired = False
         try:
-            try:
-                if handle.seek(0, os.SEEK_END) == 0:
-                    handle.write(b"\0")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                handle.seek(0)
-            except OSError as error:
-                raise PipelineError("pipeline lock initialization failed") from error
             if os.name == "nt":
                 import msvcrt
 
                 while True:
                     try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
                         break
                     except OSError as error:
                         if error.errno not in (errno.EACCES, errno.EAGAIN):
@@ -317,7 +407,7 @@ def _publication_lock(
                 while True:
                     try:
                         fcntl.flock(
-                            handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                            descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB
                         )
                         break
                     except OSError as error:
@@ -334,25 +424,26 @@ def _publication_lock(
                                 "pipeline lock wait failed"
                             ) from sleep_error
             acquired = True
+            _validate_open_lock(lock_path, descriptor, None)
             if cancelled():
                 raise PipelineCancelled("pipeline lock wait cancelled")
             yield
         finally:
             if acquired:
                 try:
-                    handle.seek(0)
+                    os.lseek(descriptor, 0, os.SEEK_SET)
                     if os.name == "nt":
                         import msvcrt
 
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
                     else:
                         import fcntl
 
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                        fcntl.flock(descriptor, fcntl.LOCK_UN)
                 except OSError:
                     pass
             try:
-                handle.close()
+                os.close(descriptor)
             except OSError:
                 pass
     finally:
