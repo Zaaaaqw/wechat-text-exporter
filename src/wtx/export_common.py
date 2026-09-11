@@ -147,7 +147,16 @@ def publish_text_export(
     try:
         with _publication_lock(root, cancelled):
             if partial.exists():
-                raise ExportError(f"{suffix.upper()} partial already exists")
+                try:
+                    residue = _delete_pipeline_file(partial)
+                except Exception:
+                    residue = partial.name
+                if residue is not None:
+                    cleanup_error = ExportError(
+                        f"{suffix.upper()} stale partial cleanup failed"
+                    )
+                    cleanup_error.cleanup_failures = (residue,)
+                    raise cleanup_error
 
             iterator: Iterator[MessageRecord] | None = None
             try:

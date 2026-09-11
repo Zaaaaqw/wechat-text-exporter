@@ -264,14 +264,17 @@ def test_success_atomically_replaces_previous_complete_files(tmp_path: Path) -> 
     assert not list(tmp_path.glob("*.partial"))
 
 
-def test_unknown_preexisting_partial_is_preserved_and_rejected(tmp_path: Path) -> None:
+def test_regular_single_link_stale_partial_is_removed_before_retry(
+    tmp_path: Path,
+) -> None:
     partial = tmp_path / "messages.csv.partial"
     partial.write_text("stale private data", "utf-8")
 
-    with pytest.raises(RuntimeError, match="partial already exists"):
-        export_csv(StreamingIndex([record("fresh", "fresh body")]), tmp_path)
+    export_csv(StreamingIndex([record("fresh", "fresh body")]), tmp_path)
 
-    assert partial.read_text("utf-8") == "stale private data"
+    assert not partial.exists()
+    _, rows = read_csv(tmp_path / "messages.csv")
+    assert rows[0]["message_id"] == "fresh"
 
 
 def test_cancel_while_waiting_does_not_delete_another_publishers_partial(
@@ -392,18 +395,37 @@ def test_preexisting_hardlinked_partial_is_rejected_without_touching_victim(
     os.chmod(victim, stat.S_IREAD)
     original_mode = stat.S_IMODE(victim.stat().st_mode)
     try:
-        with pytest.raises(RuntimeError, match="partial already exists"):
+        with pytest.raises(RuntimeError, match="stale partial cleanup failed") as raised:
             if kind == "csv":
                 export_csv(StreamingIndex([record("id", "body")]), tmp_path)
             else:
                 export_json(StreamingIndex([record("id", "body")]), tmp_path, {})
 
+        assert raised.value.cleanup_failures == (partial.name,)
         assert victim.read_bytes() == victim_bytes
         assert partial.read_bytes() == victim_bytes
         assert stat.S_IMODE(victim.stat().st_mode) == original_mode
         assert victim.stat().st_nlink == 2
     finally:
         os.chmod(victim, stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_stale_partial_delete_failure_has_fixed_error_and_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    partial = tmp_path / "messages.csv.partial"
+    partial.write_text("stale private data", "utf-8")
+    monkeypatch.setattr(
+        export_common_module,
+        "_delete_pipeline_file",
+        lambda _path: partial.name,
+    )
+
+    with pytest.raises(RuntimeError, match="^CSV stale partial cleanup failed$") as raised:
+        export_csv(StreamingIndex([record("id", "body")]), tmp_path)
+
+    assert raised.value.cleanup_failures == (partial.name,)
+    assert partial.read_text("utf-8") == "stale private data"
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
