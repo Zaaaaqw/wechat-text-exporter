@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 import pytest
 
 from wtx.domain import ConversationType, MessageRecord
+import wtx.pipeline as pipeline_module
 from wtx.pipeline import (
     CHECKPOINT_VERSION,
     INDEX_SCHEMA_VERSION,
@@ -19,6 +21,7 @@ from wtx.pipeline import (
     MessagePipeline,
     PipelineCancelled,
     PipelinePhase,
+    _windows_move_file_ex,
 )
 
 
@@ -263,7 +266,7 @@ def test_initial_cancel_checks_before_consuming_and_accepts_relative_owned_path(
     tmp_path: Path,
 ) -> None:
     pipeline = prepared_pipeline(tmp_path)
-    (tmp_path / "owned.partial").write_text("partial", "utf-8")
+    (tmp_path / "messages.json.partial").write_text("partial", "utf-8")
     consumed = False
 
     def records():
@@ -275,10 +278,10 @@ def test_initial_cancel_checks_before_consuming_and_accepts_relative_owned_path(
         pipeline.normalize(
             records(),
             cancel_requested=lambda: True,
-            owned_partial_outputs=["owned.partial"],
+            owned_partial_outputs=["messages.json.partial"],
         )
     assert consumed is False
-    assert not (tmp_path / "owned.partial").exists()
+    assert not (tmp_path / "messages.json.partial").exists()
 
 
 def test_cancel_then_parser_error_then_third_attempt_succeeds(tmp_path: Path) -> None:
@@ -344,14 +347,14 @@ def test_interruption_after_index_replace_leaves_restartable_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pipeline = prepared_pipeline(tmp_path)
-    real_replace = os.replace
+    real_replace = pipeline_module._atomic_replace
 
-    def replace_then_interrupt(source: object, destination: object) -> None:
+    def replace_then_interrupt(source: Path, destination: Path) -> None:
         real_replace(source, destination)
         if Path(destination) == tmp_path / "normalized.sqlite3":
             raise KeyboardInterrupt("synthetic hard interruption")
 
-    monkeypatch.setattr(os, "replace", replace_then_interrupt)
+    monkeypatch.setattr(pipeline_module, "_atomic_replace", replace_then_interrupt)
     with pytest.raises(KeyboardInterrupt, match="synthetic hard interruption"):
         pipeline.normalize(iter([record("interrupted")]))
     assert json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))[
@@ -378,3 +381,142 @@ def test_checkpoint_records_schema_and_content_hash(tmp_path: Path) -> None:
         (tmp_path / "normalized.sqlite3").read_bytes()
     ).hexdigest()
     assert checkpoint["index_record_count"] == 1
+
+
+def test_parser_iterator_is_closed_on_success_cancel_failure_and_resume(
+    tmp_path: Path,
+) -> None:
+    closed: list[str] = []
+
+    class Stream:
+        def __init__(self, label: str, failure: bool = False) -> None:
+            self.label = label
+            self.failure = failure
+            self.position = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self.position == 0:
+                self.position += 1
+                return record(self.label)
+            if self.failure:
+                raise RuntimeError(self.label)
+            raise StopIteration
+
+        def close(self):
+            closed.append(self.label)
+
+    def stream(label: str, failure: bool = False):
+        return Stream(label, failure)
+
+    success = prepared_pipeline(tmp_path / "success")
+    success.normalize(stream("success")).close()
+
+    cancelled = prepared_pipeline(tmp_path / "cancel")
+    with pytest.raises(PipelineCancelled):
+        cancelled.normalize(stream("cancel"), cancel_requested=lambda: True)
+
+    failed = prepared_pipeline(tmp_path / "failed")
+    with pytest.raises(RuntimeError, match="failed"):
+        failed.normalize(stream("failed", failure=True))
+
+    resumed = MessagePipeline(tmp_path / "success", identity())
+    resumed.normalize(stream("resume-skipped")).close()
+    assert closed == ["success", "cancel", "failed", "resume-skipped"]
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    ["checkpoint.json", "normalized.sqlite3", ".pipeline.lock", "other.partial"],
+)
+def test_owned_cleanup_only_accepts_whitelisted_export_partials(
+    tmp_path: Path, candidate: str
+) -> None:
+    pipeline = prepared_pipeline(tmp_path)
+    target = tmp_path / candidate
+    target.write_text("keep", "utf-8")
+    with pytest.raises(ValueError):
+        pipeline.normalize(iter(()), owned_partial_outputs=[candidate])
+    assert target.read_text("utf-8") == "keep"
+
+
+def test_owned_cleanup_rejects_symlink_without_deleting_target(tmp_path: Path) -> None:
+    pipeline = prepared_pipeline(tmp_path / "root")
+    target = tmp_path / "target.txt"
+    target.write_text("keep", "utf-8")
+    link = pipeline.root / "messages.json.partial"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink privilege unavailable")
+    with pytest.raises(ValueError, match="reparse|symbolic"):
+        pipeline.normalize(iter(()), owned_partial_outputs=[link])
+    assert target.read_text("utf-8") == "keep"
+    assert link.is_symlink()
+
+
+def test_schema_validation_rejects_changed_type_nullability_and_extra_index(
+    tmp_path: Path,
+) -> None:
+    first = prepared_pipeline(tmp_path)
+    index = first.normalize(iter([record("1")]))
+    index.close()
+    checkpoint = json.loads((tmp_path / "checkpoint.json").read_text("utf-8"))
+    checkpoint["phase"] = "DECODED"
+    (tmp_path / "checkpoint.json").write_text(json.dumps(checkpoint), "utf-8")
+    connection = sqlite3.connect(tmp_path / "normalized.sqlite3")
+    connection.execute("CREATE INDEX extra_index ON messages(content)")
+    connection.commit()
+    connection.close()
+    new_hash = hashlib.sha256((tmp_path / "normalized.sqlite3").read_bytes()).hexdigest()
+    checkpoint["index_sha256"] = new_hash
+    (tmp_path / "checkpoint.json").write_text(json.dumps(checkpoint), "utf-8")
+    with pytest.raises(CheckpointError, match="schema"):
+        MessagePipeline(tmp_path, identity())
+
+
+def test_windows_replace_requests_replace_and_write_through_flags(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.write_text("new", "utf-8")
+    calls = []
+
+    class Kernel32:
+        def MoveFileExW(self, old, new, flags):
+            calls.append((old, new, flags))
+            return 1
+
+    _windows_move_file_ex(source, destination, Kernel32())
+    assert calls[0][2] & 0x1
+    assert calls[0][2] & 0x8
+
+
+def test_two_publishers_choose_first_complete_index(tmp_path: Path) -> None:
+    prepared_pipeline(tmp_path)
+    first = MessagePipeline(tmp_path, identity())
+    second = MessagePipeline(tmp_path, identity())
+    barrier = threading.Barrier(2)
+    outputs: list[list[str]] = []
+
+    def run(pipeline: MessagePipeline, value: str) -> None:
+        def rows():
+            barrier.wait()
+            yield record(value)
+
+        result = pipeline.normalize(rows())
+        outputs.append([item.message_id for item in result.iter_messages()])
+        result.close()
+
+    threads = [
+        threading.Thread(target=run, args=(first, "one")),
+        threading.Thread(target=run, args=(second, "two")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(outputs) == 2
+    assert outputs[0] == outputs[1]
+    MessagePipeline(tmp_path, identity())

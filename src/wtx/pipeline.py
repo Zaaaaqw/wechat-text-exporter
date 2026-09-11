@@ -5,12 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
+import threading
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
 import unicodedata
 
@@ -22,6 +26,17 @@ INDEX_SCHEMA_VERSION = 1
 TRANSACTION_RECORDS = 5_000
 _INDEX_NAME = "normalized.sqlite3"
 _CHECKPOINT_NAME = "checkpoint.json"
+_LOCK_NAME = ".pipeline.lock"
+_ALLOWED_PARTIAL_NAMES = frozenset(
+    {
+        "messages.csv.partial",
+        "messages.json.partial",
+        "messages.html.partial",
+        "manifest.json.partial",
+    }
+)
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
 
 
 class PipelinePhase(str, Enum):
@@ -105,13 +120,38 @@ class _Checkpoint:
     index_record_count: int | None = None
 
 
-def _within(root: Path, candidate: Path) -> Path:
-    resolved = candidate.resolve()
+def _is_reparse(path: Path) -> bool:
     try:
-        resolved.relative_to(root)
-    except ValueError as error:
-        raise ValueError("path must be inside working root") from error
-    return resolved
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & 0x400
+    )
+
+
+def _owned_path(root: Path, value: Path | str) -> Path:
+    supplied = Path(value)
+    if ".." in supplied.parts:
+        raise ValueError("owned output path must not traverse working root")
+    candidate = supplied if supplied.is_absolute() else root / supplied
+    absolute = Path(os.path.abspath(candidate))
+    try:
+        if os.path.commonpath((str(root), str(absolute))) != str(root):
+            raise ValueError("owned output path must be inside working root")
+        relative = absolute.relative_to(root)
+    except (ValueError, OSError) as error:
+        raise ValueError("owned output path must be inside working root") from error
+    if not relative.parts or absolute.name not in _ALLOWED_PARTIAL_NAMES:
+        raise ValueError("owned output is not an approved partial export")
+    current = root
+    for component in relative.parts:
+        current = current / component
+        if _is_reparse(current):
+            raise ValueError("owned output path contains symbolic link or reparse point")
+    if absolute.exists() and not absolute.is_file():
+        raise ValueError("owned output must be a regular file")
+    return absolute
 
 
 def _sha256_file(path: Path) -> str:
@@ -129,16 +169,89 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_directory(directory: Path) -> None:
-    """Best effort directory sync; opening directories is unsupported on Windows."""
-
-    try:
-        descriptor = os.open(str(directory), os.O_RDONLY)
-    except OSError:
-        return
+    descriptor = os.open(str(directory), os.O_RDONLY)
     try:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _windows_move_file_ex(
+    source: Path, destination: Path, kernel32: object | None = None
+) -> None:
+    """Atomically replace with write-through durability on Windows."""
+
+    if kernel32 is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        move = kernel32.MoveFileExW
+        move.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
+        move.restype = ctypes.c_int
+    else:
+        move = kernel32.MoveFileExW
+    flags = 0x1 | 0x8  # MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if not move(str(source), str(destination), flags):
+        code = ctypes.get_last_error()
+        raise PipelineError(f"atomic replace failed (WIN32_{code})")
+
+
+def _atomic_replace(source: Path, destination: Path) -> None:
+    try:
+        if os.name == "nt":
+            _windows_move_file_ex(source, destination)
+        else:
+            os.replace(source, destination)
+            _fsync_directory(destination.parent)
+    except PipelineError:
+        raise
+    except OSError as error:
+        raise PipelineError("atomic replace failed") from error
+
+
+@contextmanager
+def _publication_lock(root: Path) -> Iterator[None]:
+    lock_path = root / _LOCK_NAME
+    if _is_reparse(lock_path):
+        raise PipelineError("pipeline lock is a reparse point")
+    key = os.path.normcase(str(root))
+    with _THREAD_LOCKS_GUARD:
+        thread_lock = _THREAD_LOCKS.setdefault(key, threading.Lock())
+    with thread_lock:
+        handle = lock_path.open("a+b")
+        acquired = False
+        try:
+            if handle.seek(0, os.SEEK_END) == 0:
+                handle.write(b"\0")
+                handle.flush()
+                os.fsync(handle.fileno())
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
 
 
 def _atomic_json(path: Path, value: Mapping[str, object]) -> None:
@@ -158,12 +271,11 @@ def _atomic_json(path: Path, value: Mapping[str, object]) -> None:
             target.write("\n")
             target.flush()
             os.fsync(target.fileno())
-        os.replace(temporary, path)
-        _fsync_directory(path.parent)
+        _atomic_replace(temporary, path)
     finally:
         try:
             temporary.unlink()
-        except FileNotFoundError:
+        except OSError:
             pass
 
 
@@ -244,6 +356,57 @@ INSERT OR IGNORE INTO messages(
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
+_EXPECTED_COLUMNS = {
+    "metadata": (
+        (0, "key", "TEXT", 1, None, 1),
+        (1, "value", "TEXT", 1, None, 0),
+    ),
+    "messages": tuple(
+        (number, name, kind, 1, None, 1 if number == 0 else 0)
+        for number, (name, kind) in enumerate(
+            (
+                ("message_key", "TEXT"),
+                ("conversation_id", "TEXT"),
+                ("conversation_name", "TEXT"),
+                ("conversation_type", "TEXT"),
+                ("sender_id", "TEXT"),
+                ("sender_name", "TEXT"),
+                ("sent_at", "INTEGER"),
+                ("sent_at_iso", "TEXT"),
+                ("content", "TEXT"),
+                ("message_id", "TEXT"),
+            )
+        )
+    ),
+}
+
+
+def _normalized_sql(value: str) -> str:
+    return (
+        " ".join(value.split())
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .casefold()
+    )
+
+
+_EXPECTED_OBJECT_SQL = {
+    "metadata": _normalized_sql(
+        "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID"
+    ),
+    "messages": _normalized_sql(
+        """CREATE TABLE messages (
+        message_key TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
+        conversation_name TEXT NOT NULL, conversation_type TEXT NOT NULL,
+        sender_id TEXT NOT NULL, sender_name TEXT NOT NULL,
+        sent_at INTEGER NOT NULL, sent_at_iso TEXT NOT NULL,
+        content TEXT NOT NULL, message_id TEXT NOT NULL) WITHOUT ROWID"""
+    ),
+    "messages_sort": _normalized_sql(
+        "CREATE INDEX messages_sort ON messages(sent_at, message_id, conversation_id)"
+    ),
+}
+
 
 class NormalizedIndex:
     """A streaming, read-only view over the normalized SQLite index."""
@@ -312,40 +475,47 @@ def _validate_index(
         integrity = connection.execute("PRAGMA integrity_check").fetchone()
         if integrity != ("ok",):
             raise CheckpointError("normalized index integrity check failed")
-        columns = tuple(
-            row[1] for row in connection.execute("PRAGMA table_info('messages')")
-        )
-        expected_columns = (
-            "message_key",
-            "conversation_id",
-            "conversation_name",
-            "conversation_type",
-            "sender_id",
-            "sender_name",
-            "sent_at",
-            "sent_at_iso",
-            "content",
-            "message_id",
-        )
-        if columns != expected_columns:
-            raise CheckpointError("normalized index schema mismatch")
-        indexes = {
-            row[1]: tuple(
-                item[2]
-                for item in connection.execute(f"PRAGMA index_info('{row[1]}')")
+        objects = {
+            row[0]: _normalized_sql(row[1])
+            for row in connection.execute(
+                """SELECT name, sql FROM sqlite_master
+                   WHERE name NOT LIKE 'sqlite_%' AND type IN ('table', 'index')"""
             )
+        }
+        if objects != _EXPECTED_OBJECT_SQL:
+            raise CheckpointError("normalized index schema objects mismatch")
+        for table, expected in _EXPECTED_COLUMNS.items():
+            actual = tuple(connection.execute(f"PRAGMA table_info('{table}')"))
+            if actual != expected:
+                raise CheckpointError("normalized index schema columns mismatch")
+        metadata_indexes = tuple(connection.execute("PRAGMA index_list('metadata')"))
+        if metadata_indexes != ((0, "sqlite_autoindex_metadata_1", 1, "pk", 0),):
+            raise CheckpointError("normalized index schema metadata key mismatch")
+        message_indexes = {
+            row[1]: (row[2], row[3], row[4])
             for row in connection.execute("PRAGMA index_list('messages')")
         }
-        if indexes.get("messages_sort") != (
-            "sent_at",
-            "message_id",
-            "conversation_id",
-        ):
+        if message_indexes != {
+            "messages_sort": (0, "c", 0),
+            "sqlite_autoindex_messages_1": (1, "pk", 0),
+        }:
             raise CheckpointError("normalized index sort index mismatch")
+        sort_xinfo = tuple(
+            (row[2], row[3], row[4], row[5])
+            for row in connection.execute("PRAGMA index_xinfo('messages_sort')")
+        )
+        if sort_xinfo != (
+            ("sent_at", 0, "BINARY", 1),
+            ("message_id", 0, "BINARY", 1),
+            ("conversation_id", 0, "BINARY", 1),
+            ("message_key", 0, "BINARY", 0),
+        ):
+            raise CheckpointError("normalized index sort definition mismatch")
         metadata = dict(connection.execute("SELECT key, value FROM metadata"))
-        if metadata.get("schema_version") != str(INDEX_SCHEMA_VERSION):
-            raise CheckpointError("normalized index schema version mismatch")
-        if metadata.get("input_identity_digest") != expected_digest:
+        if metadata != {
+            "schema_version": str(INDEX_SCHEMA_VERSION),
+            "input_identity_digest": expected_digest,
+        }:
             raise CheckpointError("normalized index input identity mismatch")
         count = int(connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
         if count != expected_count:
@@ -353,11 +523,17 @@ def _validate_index(
         return connection
     except (OSError, sqlite3.Error, ValueError) as error:
         if connection is not None:
-            connection.close()
+            try:
+                connection.close()
+            except BaseException:
+                pass
         raise CheckpointError("normalized index validation failed") from error
     except BaseException:
         if connection is not None:
-            connection.close()
+            try:
+                connection.close()
+            except BaseException:
+                pass
         raise
 
 
@@ -418,13 +594,34 @@ class MessagePipeline:
         cancel_requested: Callable[[], bool] | None = None,
         owned_partial_outputs: Sequence[Path | str] = (),
     ) -> NormalizedIndex:
-        owned = tuple(
-            _within(
-                self.root,
-                Path(path) if Path(path).is_absolute() else self.root / Path(path),
+        iterator = iter(records)
+        try:
+            result = self._normalize_iterator(
+                iterator,
+                cancel_requested=cancel_requested,
+                owned_partial_outputs=owned_partial_outputs,
             )
-            for path in owned_partial_outputs
-        )
+        except BaseException:
+            self._close_iterator(iterator, suppress=True)
+            raise
+        try:
+            self._close_iterator(iterator, suppress=False)
+        except BaseException:
+            try:
+                result.close()
+            except BaseException:
+                pass
+            raise
+        return result
+
+    def _normalize_iterator(
+        self,
+        iterator: Iterator[MessageRecord],
+        *,
+        cancel_requested: Callable[[], bool] | None,
+        owned_partial_outputs: Sequence[Path | str],
+    ) -> NormalizedIndex:
+        owned = tuple(_owned_path(self.root, path) for path in owned_partial_outputs)
         if self._checkpoint is None:
             raise InvalidPhaseTransition("pipeline has not been initialized")
         if _PHASE_NUMBER[self._checkpoint.phase] >= _PHASE_NUMBER[PipelinePhase.PARSED]:
@@ -459,7 +656,6 @@ class MessagePipeline:
                 ),
             )
             connection.execute("BEGIN IMMEDIATE")
-            iterator = iter(records)
             while True:
                 if cancelled():
                     raise PipelineCancelled("normalization cancelled")
@@ -507,50 +703,82 @@ class MessagePipeline:
             )
             checked.close()
 
-            # A checkpoint and SQLite file cannot be replaced as one filesystem
-            # transaction.  Detach any old index identity first, so interruption
-            # before the final checkpoint always leaves a restartable DECODED job.
-            if self._checkpoint.index_sha256 is not None:
-                self._write_checkpoint(_Checkpoint(PipelinePhase.DECODED))
-            os.replace(temporary_index, self.index_path)
-            temporary_index = None
-            _fsync_directory(self.root)
-            self._write_checkpoint(checkpoint)
-            verified = self._validated_connection(checkpoint)
-            return NormalizedIndex(self.index_path, verified, committed_batches)
-        except PipelineCancelled:
-            if connection is not None:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                connection.close()
-                connection = None
-            self._remove_temporary_index(temporary_index)
-            temporary_index = None
-            self._remove_owned(owned)
-            raise
+            with _publication_lock(self.root):
+                current = self._load_checkpoint()
+                self._checkpoint = current
+                if _PHASE_NUMBER[current.phase] >= _PHASE_NUMBER[PipelinePhase.PARSED]:
+                    published = self._validated_connection(current)
+                    self._remove_temporary_index(temporary_index)
+                    temporary_index = None
+                    return NormalizedIndex(self.index_path, published)
+                if current.phase is not PipelinePhase.DECODED:
+                    raise CheckpointError("pipeline phase changed during normalization")
+                # Detach an older published identity before replacing its bytes.
+                if current.index_sha256 is not None:
+                    self._write_checkpoint(_Checkpoint(PipelinePhase.DECODED))
+                _atomic_replace(temporary_index, self.index_path)
+                temporary_index = None
+                self._write_checkpoint(checkpoint)
+                verified = self._validated_connection(checkpoint)
+                return NormalizedIndex(self.index_path, verified, committed_batches)
         except BaseException:
-            if connection is not None:
+            self._cleanup_failed_build(connection, temporary_index, owned)
+            raise
+
+    @staticmethod
+    def _close_iterator(iterator: Iterator[MessageRecord], *, suppress: bool) -> None:
+        close = getattr(iterator, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except BaseException as error:
+            if not suppress:
+                raise PipelineError("message iterator close failed") from error
+
+    def _cleanup_failed_build(
+        self,
+        connection: sqlite3.Connection | None,
+        temporary_index: Path | None,
+        owned: Sequence[Path],
+    ) -> None:
+        if connection is not None:
+            try:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
+            except BaseException:
+                pass
+            try:
                 connection.close()
+            except BaseException:
+                pass
+        try:
             self._remove_temporary_index(temporary_index)
+        except BaseException:
+            pass
+        try:
             self._remove_owned(owned)
-            raise
+        except BaseException:
+            pass
 
     def _remove_temporary_index(self, path: Path | None) -> None:
         if path is None:
             return
         for owned_path in (path, Path(str(path) + "-journal")):
-            try:
-                owned_path.unlink()
-            except FileNotFoundError:
-                pass
+            for _attempt in range(2):
+                try:
+                    owned_path.unlink()
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    continue
 
     def _remove_owned(self, paths: Sequence[Path]) -> None:
         for path in paths:
             try:
-                path.unlink()
-            except FileNotFoundError:
+                _owned_path(self.root, path).unlink()
+            except (FileNotFoundError, OSError, ValueError):
                 pass
 
     def _checkpoint_document(self, checkpoint: _Checkpoint) -> dict[str, object]:
