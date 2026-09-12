@@ -48,7 +48,8 @@ def _adapter() -> Wechat411363Adapter:
 
 
 def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False,
-                        contacts: bool = True, empty_messages: bool = False) -> None:
+                        contacts: bool = True, empty_messages: bool = False,
+                        people_rows=None, member_rows=None, group_members: bool = True) -> None:
     plain = path.with_suffix(".plain")
     connection = sqlite3.connect(plain)
     try:
@@ -56,15 +57,19 @@ def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False,
         connection.execute("VACUUM")
         if contacts:
             connection.execute("CREATE TABLE people (user_id TEXT, nick TEXT, note TEXT, handle TEXT, is_deleted INTEGER)")
-        connection.execute("CREATE TABLE members (room_id TEXT, user_id TEXT, room_name TEXT)")
+        if group_members:
+            connection.execute("CREATE TABLE members (room_id TEXT, user_id TEXT, room_name TEXT)")
         if contacts:
-            connection.executemany("INSERT INTO people VALUES (?,?,?,?,?)", [
+            connection.executemany("INSERT INTO people VALUES (?,?,?,?,?)", people_rows if people_rows is not None else [
                 ("alice", "艾丽丝", "", "", 0),
                 ("bob", "鲍勃", "", "", 0),
                 ("room@chatroom", "项目群", "", "", 0),
                 ("self", "我", "", "", 0),
             ])
-        connection.execute("INSERT INTO members VALUES ('room@chatroom','bob','群内小鲍')")
+        if group_members:
+            connection.executemany("INSERT INTO members VALUES (?,?,?)", member_rows if member_rows is not None else [
+                ("room@chatroom", "bob", "群内小鲍")
+            ])
         if messages:
             connection.execute("CREATE TABLE Msg_0a (msg_id TEXT, talker TEXT, sender TEXT, create_time INTEGER, type INTEGER, subtype INTEGER, is_sender INTEGER, body BLOB)")
             if not empty_messages:
@@ -353,6 +358,53 @@ def test_missing_contact_table_falls_back_to_stable_id_with_quality_warning(tmp_
     assert job.last_delivery is not None
     rows = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"]
     assert rows[0]["sender_name"] == "alice"
+
+
+def test_all_contact_and_member_databases_are_merged_deterministically(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    _encrypted_database(
+        storage / "extra.db", messages=False,
+        people_rows=[("alice", "", "跨库备注", "", 0)],
+        member_rows=[("room@chatroom", "bob", "AAA-跨库群昵称")],
+    )
+    provider.paths = ("db_storage/main.db", "db_storage/extra.db")
+    job._database_roles[DatabaseRole.CONTACTS] = ("main.db", "extra.db")
+    job._database_roles[DatabaseRole.GROUP_MEMBERS] = ("main.db", "extra.db")
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert job.last_delivery is not None
+    rows = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"]
+    assert rows[0]["sender_name"] == "跨库备注"
+    assert rows[1]["sender_name"] == "AAA-跨库群昵称"
+    assert verify_delivery(job.last_delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
+
+
+def test_missing_later_contact_table_warns_without_dropping_other_contacts(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    _encrypted_database(storage / "extra.db", messages=False, contacts=False)
+    provider.paths = ("db_storage/main.db", "db_storage/extra.db")
+    job._database_roles[DatabaseRole.CONTACTS] = ("main.db", "extra.db")
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert any(item.code == "CONTACTS_UNAVAILABLE" and item.relative_path == "extra.db"
+               for item in summary.diagnostics)
+    assert job.last_delivery is not None
+    rows = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"]
+    assert rows[0]["sender_name"] == "艾丽丝"
+
+
+def test_missing_later_member_table_warns_without_dropping_other_members(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    _encrypted_database(storage / "extra.db", messages=False, group_members=False)
+    provider.paths = ("db_storage/main.db", "db_storage/extra.db")
+    job._database_roles[DatabaseRole.GROUP_MEMBERS] = ("main.db", "extra.db")
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert any(item.code == "GROUP_MEMBERS_UNAVAILABLE" and item.relative_path == "extra.db"
+               for item in summary.diagnostics)
+    assert job.last_delivery is not None
+    rows = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"]
+    assert rows[1]["sender_name"] == "群内小鲍"
 
 
 def test_partial_shard_diagnostics_survive_verified_index_reuse(tmp_path: Path) -> None:

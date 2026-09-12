@@ -12,6 +12,7 @@ from enum import Enum
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from threading import Event
 from typing import Callable, Mapping, Sequence
@@ -34,7 +35,7 @@ from .pipeline import (
     InputIdentity, MessagePipeline, NormalizedIndex, PipelineCancelled,
     PipelineError, PipelinePhase, _atomic_json,
 )
-from .schema import DatabaseRole, MissingSchemaError, Wechat411363Adapter
+from .schema import DatabaseRole, MissingSchemaError, SchemaError, Wechat411363Adapter
 from .snapshot import SnapshotError, SnapshotResult, SnapshotService
 from .sqlcipher import CipherParameters, DecodeError, Wechat411363Adapter as CipherAdapter, decode_database
 
@@ -414,28 +415,33 @@ class ExportJob:
     def _contacts(
         self, decoded: Mapping[str, Path], adapter: Wechat411363Adapter,
     ) -> ContactDirectory:
-        contact_names = self._database_roles.get(DatabaseRole.CONTACTS, ())
-        if contact_names:
-            try:
-                contacts = load_contact_directory(
-                    {DatabaseRole.CONTACTS: decoded[contact_names[0]]}, adapter
-                ).contacts
-            except MissingSchemaError:
-                contacts = ()
+        contacts, members = [], []
+        for role, collected, warning in (
+            (DatabaseRole.CONTACTS, contacts, "CONTACTS_UNAVAILABLE"),
+            (DatabaseRole.GROUP_MEMBERS, members, "GROUP_MEMBERS_UNAVAILABLE"),
+        ):
+            names = sorted(self._database_roles.get(role, ()), key=str.casefold)
+            if not names:
                 self.last_diagnostics = (*self.last_diagnostics, ShardDiagnostic(
-                    contact_names[0], "CONTACTS_UNAVAILABLE", "REQUIRED_COLUMNS_MISSING"
+                    "", warning, "ROLE_NOT_CONFIGURED"
                 ))
-        else:
-            contacts = ()
-            self.last_diagnostics = (*self.last_diagnostics, ShardDiagnostic(
-                "", "CONTACTS_UNAVAILABLE", "ROLE_NOT_CONFIGURED"
-            ))
-        member_names = self._database_roles.get(DatabaseRole.GROUP_MEMBERS, ())
-        members = (
-            load_contact_directory(
-                {DatabaseRole.GROUP_MEMBERS: decoded[member_names[0]]}, adapter
-            ).group_members if member_names else ()
-        )
+            for name in names:
+                try:
+                    directory = load_contact_directory({role: decoded[name]}, adapter)
+                except MissingSchemaError:
+                    self.last_diagnostics = (*self.last_diagnostics, ShardDiagnostic(
+                        name, warning, "REQUIRED_COLUMNS_MISSING"
+                    ))
+                    continue
+                except (SchemaError, sqlite3.DatabaseError, OSError, ValueError) as error:
+                    code = "CONTACTS_FAILED" if role is DatabaseRole.CONTACTS else "GROUP_MEMBERS_FAILED"
+                    detail = "SCHEMA_ERROR" if isinstance(error, SchemaError) else "DATABASE_ERROR"
+                    self.last_diagnostics = (*self.last_diagnostics, ShardDiagnostic(name, code, detail))
+                    raise ExportJobError(code, self.last_diagnostics) from None
+                collected.extend(
+                    directory.contacts if role is DatabaseRole.CONTACTS
+                    else directory.group_members
+                )
         return ContactDirectory.build(contacts, members)
 
     @staticmethod
