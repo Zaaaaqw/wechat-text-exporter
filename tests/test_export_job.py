@@ -46,20 +46,22 @@ def _adapter() -> Wechat411363Adapter:
     )
 
 
-def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False) -> None:
+def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False, contacts: bool = True) -> None:
     plain = path.with_suffix(".plain")
     connection = sqlite3.connect(plain)
     try:
         connection.execute("PRAGMA page_size=4096")
         connection.execute("VACUUM")
-        connection.execute("CREATE TABLE people (user_id TEXT, nick TEXT, note TEXT, handle TEXT, is_deleted INTEGER)")
+        if contacts:
+            connection.execute("CREATE TABLE people (user_id TEXT, nick TEXT, note TEXT, handle TEXT, is_deleted INTEGER)")
         connection.execute("CREATE TABLE members (room_id TEXT, user_id TEXT, room_name TEXT)")
-        connection.executemany("INSERT INTO people VALUES (?,?,?,?,?)", [
-            ("alice", "艾丽丝", "", "", 0),
-            ("bob", "鲍勃", "", "", 0),
-            ("room@chatroom", "项目群", "", "", 0),
-            ("self", "我", "", "", 0),
-        ])
+        if contacts:
+            connection.executemany("INSERT INTO people VALUES (?,?,?,?,?)", [
+                ("alice", "艾丽丝", "", "", 0),
+                ("bob", "鲍勃", "", "", 0),
+                ("room@chatroom", "项目群", "", "", 0),
+                ("self", "我", "", "", 0),
+            ])
         connection.execute("INSERT INTO members VALUES ('room@chatroom','bob','群内小鲍')")
         if messages:
             connection.execute("CREATE TABLE Msg_0a (msg_id TEXT, talker TEXT, sender TEXT, create_time INTEGER, type INTEGER, subtype INTEGER, is_sender INTEGER, body BLOB)")
@@ -109,14 +111,18 @@ class Provider:
         return result
 
 
-def _fixture(tmp_path: Path, *, bad_shard: bool = False, running: bool = False, wal: bool = False):
+def _fixture(tmp_path: Path, *, bad_shard: bool = False, running: bool = False, wal: bool = False,
+             corrupt_cipher: bool = False, main_messages: bool = True, contacts: bool = True):
     account = tmp_path / "account"
     storage = account / "db_storage"
     storage.mkdir(parents=True)
-    _encrypted_database(storage / "main.db", wal=wal)
+    _encrypted_database(storage / "main.db", wal=wal, messages=main_messages, contacts=contacts)
     paths = ["db_storage/main.db"]
     if bad_shard:
         _encrypted_database(storage / "bad.db", messages=False)
+        if corrupt_cipher:
+            with (storage / "bad.db").open("r+b") as stream:
+                stream.truncate(100)
         paths.append("db_storage/bad.db")
     discovery = DiscoveryResult(Path("Weixin.exe"), "4.1.13.63", 123, "account", account, storage)
     provider = Provider(tuple(paths))
@@ -191,14 +197,96 @@ def test_verified_flags_without_acceptance_document_still_fail_closed(tmp_path: 
     assert provider.materials == []
 
 
-def test_partial_shard_diagnostics_prevent_verified_publication(tmp_path: Path) -> None:
+def test_partial_parsed_shard_reports_omission_and_verifies_remaining_rows(tmp_path: Path) -> None:
     job, request, provider, _, _ = _fixture(tmp_path, bad_shard=True)
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert any(item.code == "SCHEMA_UNSUPPORTED" for item in job.last_diagnostics)
+    assert summary.diagnostics == job.last_diagnostics
+    assert provider.materials[0].by_relative_path == {}
+    assert job.last_delivery is not None
+    assert verify_delivery(job.last_delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
+    metadata = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["metadata"]
+    assert any(item["code"] == "SCHEMA_UNSUPPORTED" for item in metadata["diagnostics"])
+
+
+def test_partial_encrypted_shard_reports_omission_and_verifies_remaining_rows(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path, bad_shard=True, corrupt_cipher=True)
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert any(item.code == "SHARD_DECODE_FAILED" and item.detail == "TRUNCATED_PAGE"
+               for item in job.last_diagnostics)
+    assert summary.diagnostics == job.last_diagnostics
+    assert job.last_delivery is not None
+    metadata = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["metadata"]
+    assert any(item["code"] == "SHARD_DECODE_FAILED" for item in metadata["diagnostics"])
+    assert provider.materials[0].by_relative_path == {}
+
+
+def test_all_message_shards_bad_stops_without_final_delivery(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path, main_messages=False)
     with pytest.raises(ExportJobError) as raised:
         job.run(request, lambda _: None, Event())
-    assert raised.value.code == "PARTIAL_SHARDS"
-    assert any(item.code == "SCHEMA_UNSUPPORTED" for item in raised.value.diagnostics)
-    assert provider.materials[0].by_relative_path == {}
+    assert raised.value.code == "ALL_SHARDS_FAILED"
     assert not tuple(request.export_root.glob("run-*"))
+    assert provider.materials[0].by_relative_path == {}
+
+
+def test_no_effective_text_rows_stops_without_final_delivery(tmp_path: Path) -> None:
+    from dataclasses import replace
+    job, request, provider, _, _ = _fixture(tmp_path)
+    assert job._schema_adapter is not None and job._schema_adapter.message is not None
+    job._schema_adapter = replace(
+        job._schema_adapter,
+        message=replace(job._schema_adapter.message, content_rules=(("2", "0", "plain"),)),
+    )
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "ALL_SHARDS_FAILED"
+    assert not tuple(request.export_root.glob("run-*"))
+    assert provider.materials[0].by_relative_path == {}
+
+
+def test_missing_contact_table_falls_back_to_stable_id_with_quality_warning(tmp_path: Path) -> None:
+    job, request, _, _, _ = _fixture(tmp_path, contacts=False)
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert any(item.code == "CONTACTS_UNAVAILABLE" for item in job.last_diagnostics)
+    assert summary.diagnostics == job.last_diagnostics
+    assert job.last_delivery is not None
+    rows = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"]
+    assert rows[0]["sender_name"] == "alice"
+
+
+def test_partial_shard_diagnostics_survive_verified_index_reuse(tmp_path: Path) -> None:
+    job, request, _, _, _ = _fixture(tmp_path, bad_shard=True)
+    first = job.run(request, lambda _: None, Event())
+    second = job.run(request, lambda _: None, Event())
+    assert second.total_message_count == first.total_message_count == 3
+    assert second.diagnostics == first.diagnostics == job.last_diagnostics
+    assert any(item.code == "SCHEMA_UNSUPPORTED" for item in second.diagnostics)
+
+
+def test_all_message_shards_failed_during_decode_stops(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path, bad_shard=True, corrupt_cipher=True)
+    job._database_roles[DatabaseRole.MESSAGES] = ("bad.db",)
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "ALL_SHARDS_FAILED"
+    assert any(item.code == "SHARD_DECODE_FAILED" for item in raised.value.diagnostics)
+    assert not tuple(request.export_root.glob("run-*"))
+    assert all(material.by_relative_path == {} for material in provider.materials)
+
+
+def test_critical_database_decode_failure_stops_without_partial_delivery(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    with (storage / "main.db").open("r+b") as stream:
+        stream.truncate(100)
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "TRUNCATED_PAGE"
+    assert not tuple(request.export_root.glob("run-*"))
+    assert all(material.by_relative_path == {} for material in provider.materials)
 
 
 def test_cancel_clears_material_and_keeps_old_delivery(tmp_path: Path) -> None:

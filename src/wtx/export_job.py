@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import json
 import os
 from pathlib import Path
 import sys
@@ -18,7 +19,7 @@ from uuid import uuid4
 
 from .access import provider_for
 from .access_model import AccessMaterialProvider, AccessOutcome
-from .contacts import load_contact_directory
+from .contacts import ContactDirectory, load_contact_directory
 from .discovery import DiscoveryError, DiscoveryResult, discover_current_account
 from .discovery_sources import CurrentUserConfigSource, CurrentUserRegistrySource
 from .discovery_windows import WindowsProcessSource
@@ -31,9 +32,9 @@ from .manifest_models import ExportResult, ExportSummary, ManifestError
 from .messages import ShardDiagnostic, iter_text_messages
 from .pipeline import (
     InputIdentity, MessagePipeline, NormalizedIndex, PipelineCancelled,
-    PipelineError, PipelinePhase,
+    PipelineError, PipelinePhase, _atomic_json,
 )
-from .schema import DatabaseRole, Wechat411363Adapter
+from .schema import DatabaseRole, MissingSchemaError, Wechat411363Adapter
 from .snapshot import SnapshotError, SnapshotResult, SnapshotService
 from .sqlcipher import CipherParameters, DecodeError, Wechat411363Adapter as CipherAdapter, decode_database
 
@@ -184,8 +185,10 @@ class ExportJob:
             self._advance(pipeline, PipelinePhase.SNAPSHOT_READY)
             decoded = self._decoded_paths(snapshot)
             if self._rank(pipeline.phase) < self._rank(PipelinePhase.PARSED):
-                self._decode(snapshot, material, decoded, cancel)
+                failed_shards = self._decode(snapshot, material, decoded, cancel)
                 self._advance(pipeline, PipelinePhase.DECODED)
+            else:
+                failed_shards = set()
             # The access material is not needed by parsing or publication.
             material.clear()
             self._emit(progress, PipelinePhase.DECODED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED))
@@ -194,33 +197,36 @@ class ExportJob:
             adapter = self._schema_adapter
             assert adapter is not None  # _require_profile checks this.
             if self._rank(pipeline.phase) >= self._rank(PipelinePhase.PARSED):
+                self.last_diagnostics = self._load_diagnostics(pipeline, identity)
                 index = pipeline.normalize((), cancel_requested=cancel.is_set)
             else:
-                contact_paths = {
-                    role: decoded[self._database_roles[role][0]]
-                    for role in (DatabaseRole.CONTACTS, DatabaseRole.GROUP_MEMBERS)
-                    if self._database_roles.get(role)
-                }
-                contacts = load_contact_directory(contact_paths, adapter)
+                contacts = self._contacts(decoded, adapter)
                 message_paths = (
                     decoded[name]
                     for name in self._database_roles[DatabaseRole.MESSAGES]
+                    if name not in failed_shards
                 )
                 parsed = iter_text_messages(message_paths, contacts, adapter)
 
                 def checked_messages():
-                    yield from parsed.messages
-                    if parsed.diagnostics:
-                        self.last_diagnostics = tuple(parsed.diagnostics)
-                        raise ExportJobError("PARTIAL_SHARDS", parsed.diagnostics)
+                    count = 0
+                    for record in parsed.messages:
+                        count += 1
+                        yield record
+                    self.last_diagnostics = (*self.last_diagnostics, *parsed.diagnostics)
+                    if count == 0:
+                        raise ExportJobError("ALL_SHARDS_FAILED", self.last_diagnostics)
+                    self._save_diagnostics(pipeline, identity, self.last_diagnostics)
 
                 index = pipeline.normalize(
                     checked_messages(), cancel_requested=cancel.is_set
                 )
             with index:
+                if index.count == 0:
+                    raise ExportJobError("ALL_SHARDS_FAILED", self.last_diagnostics)
                 self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count)
                 self._check_cancel(cancel)
-                summary = self._summary(index, discovery.version, identity.adapter_version)
+                summary = self._summary(index, discovery.version, identity.adapter_version, self.last_diagnostics)
                 root = Path(os.path.abspath(request.export_root))
                 root.mkdir(parents=True, exist_ok=True)
                 stage = root / (".staging-" + uuid4().hex)
@@ -228,6 +234,10 @@ class ExportJob:
                 metadata = {
                     "application_version": discovery.version,
                     "adapter_version": identity.adapter_version,
+                    "diagnostics": [
+                        {"relative_path": item.relative_path, "code": item.code, "detail": item.detail}
+                        for item in self.last_diagnostics
+                    ],
                 }
                 exports = ExportResult(
                     export_csv(index, stage, cancel_requested=cancel.is_set),
@@ -336,11 +346,16 @@ class ExportJob:
     def _decode(
         self, snapshot: SnapshotResult, material,
         decoded: Mapping[str, Path], cancel: Event,
-    ) -> None:
+    ) -> set[str]:
         secrets = {
             name.casefold(): value
             for name, value in material.by_relative_path.items()
         }
+        message_only = set(self._database_roles[DatabaseRole.MESSAGES]) - {
+            name for role, names in self._database_roles.items()
+            if role is not DatabaseRole.MESSAGES for name in names
+        }
+        failed: set[str] = set()
         for relative, target in sorted(decoded.items()):
             self._check_cancel(cancel)
             source = snapshot.root.joinpath(*Path(relative).parts)
@@ -349,13 +364,88 @@ class ExportJob:
             if secret is None:
                 raise ExportJobError("ACCESS_MATERIAL_INCOMPLETE")
             with secret as active:
-                self._decoder(
-                    source, target, active.reveal(), self._cipher_parameters, cancel
-                )
+                try:
+                    self._decoder(
+                        source, target, active.reveal(), self._cipher_parameters, cancel
+                    )
+                except DecodeError as error:
+                    if relative not in message_only or error.code not in {
+                        "TRUNCATED_PAGE", "INTEGRITY_CHECK_FAILED", "WAL_TRUNCATED",
+                        "WAL_HEADER_INVALID", "WAL_CHECKSUM_FAILED", "WAL_PAGE_INVALID",
+                        "WAL_SALT_MISMATCH", "WAL_AUTHENTICATION_FAILED",
+                    }:
+                        raise
+                    target.unlink(missing_ok=True)
+                    failed.add(relative)
+                    self.last_diagnostics = (*self.last_diagnostics, ShardDiagnostic(
+                        relative, "SHARD_DECODE_FAILED", error.code
+                    ))
+        return failed
+
+    def _contacts(
+        self, decoded: Mapping[str, Path], adapter: Wechat411363Adapter,
+    ) -> ContactDirectory:
+        contact_names = self._database_roles.get(DatabaseRole.CONTACTS, ())
+        if contact_names:
+            try:
+                contacts = load_contact_directory(
+                    {DatabaseRole.CONTACTS: decoded[contact_names[0]]}, adapter
+                ).contacts
+            except MissingSchemaError:
+                contacts = ()
+                self.last_diagnostics = (*self.last_diagnostics, ShardDiagnostic(
+                    contact_names[0], "CONTACTS_UNAVAILABLE", "REQUIRED_COLUMNS_MISSING"
+                ))
+        else:
+            contacts = ()
+            self.last_diagnostics = (*self.last_diagnostics, ShardDiagnostic(
+                "", "CONTACTS_UNAVAILABLE", "ROLE_NOT_CONFIGURED"
+            ))
+        member_names = self._database_roles.get(DatabaseRole.GROUP_MEMBERS, ())
+        members = (
+            load_contact_directory(
+                {DatabaseRole.GROUP_MEMBERS: decoded[member_names[0]]}, adapter
+            ).group_members if member_names else ()
+        )
+        return ContactDirectory.build(contacts, members)
+
+    @staticmethod
+    def _diagnostic_path(pipeline: MessagePipeline) -> Path:
+        return pipeline.root / "diagnostics.json"
+
+    def _save_diagnostics(
+        self, pipeline: MessagePipeline, identity: InputIdentity,
+        diagnostics: Sequence[ShardDiagnostic],
+    ) -> None:
+        _atomic_json(self._diagnostic_path(pipeline), {
+            "input_identity_digest": identity.digest(),
+            "diagnostics": [
+                {"relative_path": item.relative_path, "code": item.code, "detail": item.detail}
+                for item in diagnostics
+            ],
+        })
+
+    def _load_diagnostics(
+        self, pipeline: MessagePipeline, identity: InputIdentity,
+    ) -> tuple[ShardDiagnostic, ...]:
+        try:
+            path = self._diagnostic_path(pipeline)
+            if path.is_symlink() or path.stat().st_size > 1024 * 1024:
+                raise ValueError("invalid diagnostic ledger")
+            document = json.loads(path.read_text("utf-8"))
+            if document["input_identity_digest"] != identity.digest():
+                raise ValueError("diagnostic identity mismatch")
+            entries = document["diagnostics"]
+            if not isinstance(entries, list):
+                raise ValueError("invalid diagnostics")
+            return tuple(ShardDiagnostic(**entry) for entry in entries)
+        except (OSError, ValueError, TypeError, KeyError):
+            raise ExportJobError("DIAGNOSTICS_MISSING") from None
 
     @staticmethod
     def _summary(
-        index: NormalizedIndex, application_version: str, adapter_version: str
+        index: NormalizedIndex, application_version: str, adapter_version: str,
+        diagnostics: Sequence[ShardDiagnostic] = (),
     ) -> ExportSummary:
         direct: set[str] = set()
         groups: set[str] = set()
@@ -370,7 +460,7 @@ class ExportJob:
             count += 1
         return ExportSummary(
             application_version, adapter_version, len(direct), len(groups),
-            count, earliest, latest,
+            count, earliest, latest, tuple(diagnostics),
         )
 
     def _verify(

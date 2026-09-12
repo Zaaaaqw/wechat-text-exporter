@@ -7,6 +7,8 @@ from datetime import datetime
 import os
 from pathlib import Path
 
+from .messages import ShardDiagnostic
+
 
 class ManifestError(RuntimeError):
     """A manifest cannot be produced without weakening its guarantees."""
@@ -43,6 +45,7 @@ class ExportSummary:
     total_message_count: int
     earliest: datetime | None
     latest: datetime | None
+    diagnostics: tuple[ShardDiagnostic, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.application_version or not self.adapter_version:
