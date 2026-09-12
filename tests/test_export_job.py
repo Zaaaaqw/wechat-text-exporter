@@ -49,7 +49,8 @@ def _adapter() -> Wechat411363Adapter:
 
 def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False,
                         contacts: bool = True, empty_messages: bool = False,
-                        people_rows=None, member_rows=None, group_members: bool = True) -> None:
+                        people_rows=None, member_rows=None, group_members: bool = True,
+                        message_rows=None) -> None:
     plain = path.with_suffix(".plain")
     connection = sqlite3.connect(plain)
     try:
@@ -73,7 +74,7 @@ def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False,
         if messages:
             connection.execute("CREATE TABLE Msg_0a (msg_id TEXT, talker TEXT, sender TEXT, create_time INTEGER, type INTEGER, subtype INTEGER, is_sender INTEGER, body BLOB)")
             if not empty_messages:
-                connection.executemany("INSERT INTO Msg_0a VALUES (?,?,?,?,?,?,?,?)", [
+                connection.executemany("INSERT INTO Msg_0a VALUES (?,?,?,?,?,?,?,?)", message_rows if message_rows is not None else [
                     ("m1", "alice", "alice", 1700000000, 1, 0, 0, "你好"),
                     ("m2", "room@chatroom", "bob", 1700000001, 1, 0, 0, "群聊正文"),
                     ("m3", "alice", "self", 1700000002, 1, 0, 1, "再见"),
@@ -470,6 +471,38 @@ def test_valid_snapshot_reused_when_process_running_after_restart(tmp_path: Path
     second.run(request, lambda _: None, Event())
     assert _hash(request.snapshot_root / "main.db") == old_snapshot_hash == _hash(storage / "main.db")
     assert second.last_delivery is not None
+
+
+def test_changed_source_starts_new_snapshot_generation_and_keeps_old_delivery(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    first = job.run(request, lambda _: None, Event())
+    assert first.total_message_count == 3
+    old_delivery = job.last_delivery
+    assert old_delivery is not None
+    old_export_hash = _hash(old_delivery / "messages.json")
+    old_snapshot_hash = _hash(request.snapshot_root / "main.db")
+    _encrypted_database(storage / "main.db", message_rows=[
+        ("m1", "alice", "alice", 1700000000, 1, 0, 0, "你好"),
+        ("m2", "room@chatroom", "bob", 1700000001, 1, 0, 0, "群聊正文"),
+        ("m3", "alice", "self", 1700000002, 1, 0, 1, "再见"),
+        ("m4", "alice", "alice", 1700000003, 1, 0, 0, "新消息"),
+    ])
+    source_hash = _hash(storage / "main.db")
+    assert source_hash != old_snapshot_hash
+    second = job.run(request, lambda _: None, Event())
+    assert second.total_message_count == 4
+    assert job.last_delivery is not None and job.last_delivery != old_delivery
+    assert _hash(old_delivery / "messages.json") == old_export_hash
+    assert _hash(request.snapshot_root / "main.db") == old_snapshot_hash
+    assert _hash(storage / "main.db") == source_hash
+    assert job.last_snapshot is not None and job.last_snapshot != request.snapshot_root
+    assert _hash(job.last_snapshot / "main.db") == source_hash
+    assert verify_delivery(job.last_delivery / "manifest.json", snapshot_root=job.last_snapshot).ok
+    assert verify_delivery(old_delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
+    new_snapshot = job.last_snapshot
+    third = job.run(request, lambda _: None, Event())
+    assert third.total_message_count == 4
+    assert job.last_snapshot == new_snapshot
 
 
 def test_wal_only_message_flows_into_all_exports(tmp_path: Path) -> None:

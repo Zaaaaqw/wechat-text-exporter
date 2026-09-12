@@ -6,9 +6,10 @@ validation. Synthetic fixture injection is deliberately explicit.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -131,6 +132,7 @@ class ExportJob:
         self.synthetic_fixture = synthetic_fixture
         self._validation_report = validation_report
         self.last_delivery: Path | None = None
+        self.last_snapshot: Path | None = None
         self.last_diagnostics: tuple[ShardDiagnostic, ...] = ()
         self.last_cleanup_failures: tuple[str, ...] = ()
 
@@ -178,7 +180,9 @@ class ExportJob:
             if request.wait_for_exit is not None:
                 request.wait_for_exit(cancel)
             self._validate_destinations(request, account_root)
-            snapshot = self._snapshot_service.create(discovery, request.snapshot_root, cancel)
+            snapshot_destination = self._snapshot_destination(request.snapshot_root, discovery.db_storage, cancel)
+            self._validate_destinations(replace(request, snapshot_root=snapshot_destination), account_root)
+            snapshot = self._snapshot_service.create(discovery, snapshot_destination, cancel)
             self._check_snapshot_mapping(snapshot)
             self._emit(progress, PipelinePhase.SNAPSHOT_READY)
             self._check_cancel(cancel)
@@ -266,6 +270,7 @@ class ExportJob:
                 self._verify(final / "manifest.json", snapshot, discovery, cancel)
                 self._advance(pipeline, PipelinePhase.VERIFIED)
                 self.last_delivery = final
+                self.last_snapshot = snapshot.root
                 self._emit(progress, PipelinePhase.VERIFIED, message_count=index.count)
                 succeeded = True
                 return summary
@@ -358,6 +363,60 @@ class ExportJob:
                 raise ExportJobError("INVALID_DESTINATION")
         except (OSError, RuntimeError, ValueError):
             raise ExportJobError("INVALID_DESTINATION") from None
+
+    @staticmethod
+    def _completed_snapshot(root: Path, source: Path) -> SnapshotResult | None:
+        manifest = root / "snapshot.json"
+        if not manifest.is_file():
+            return None
+        try:
+            if manifest.stat().st_size > 4 * 1024 * 1024:
+                raise ValueError("snapshot manifest too large")
+            document = json.loads(manifest.read_text("utf-8"))
+            if document.get("state") != "complete":
+                return None
+            if os.path.normcase(os.path.abspath(document["source"])) != os.path.normcase(os.path.abspath(source)):
+                raise ValueError("snapshot belongs to another source")
+            entries = document["files"]
+            if not isinstance(entries, list) or not entries:
+                raise ValueError("snapshot has no files")
+            hashes: dict[str, str] = {}
+            for entry in entries:
+                name, digest = entry["path"], entry["sha256"]
+                path = Path(name)
+                if (not isinstance(name, str) or path.is_absolute() or ".." in path.parts
+                        or not path.parts or name in hashes or not isinstance(digest, str)
+                        or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest.casefold())):
+                    raise ValueError("invalid snapshot entry")
+                hashes[name] = digest
+            return SnapshotResult(root, tuple(root / name for name in hashes), hashes)
+        except (OSError, TypeError, ValueError, KeyError):
+            raise ExportJobError("SNAPSHOT_INVALID") from None
+
+    def _snapshot_destination(self, requested: Path, source: Path, cancel: Event) -> Path:
+        base = Path(requested).resolve(strict=False)
+        prior = self._completed_snapshot(base, source)
+        if prior is None or SnapshotService.verify_source_unchanged(prior, source):
+            return base
+        self._check_cancel(cancel)
+        paths = SnapshotService.enumerate_files(source)
+        if not paths:
+            raise ExportJobError("NO_DATABASES")
+        hashes: dict[str, str] = {}
+        for path in paths:
+            self._check_cancel(cancel)
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    self._check_cancel(cancel)
+                    digest.update(chunk)
+            hashes[path.relative_to(source).as_posix()] = digest.hexdigest()
+        candidate = SnapshotResult(base, paths, hashes)
+        if not SnapshotService.verify_source_unchanged(candidate, source):
+            raise ExportJobError("SOURCE_CHANGED")
+        encoded = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        generation = hashlib.sha256(encoded).hexdigest()[:24]
+        return base.with_name(base.name + "-gen-" + generation)
 
     def _decoded_paths(self, snapshot: SnapshotResult) -> dict[str, Path]:
         actual = {
