@@ -398,4 +398,6 @@ def verify_delivery(
         name for name in sources if name in found
     )
     diagnostics = () if not ordered else ("integrity or parity mismatch",)
-    return VerificationResult(not ordered, ordered, diagnostics)
+    if snapshot_root is None:
+        diagnostics += ("SNAPSHOT_ROOT_REQUIRED",)
+    return VerificationResult(not diagnostics, ordered, diagnostics)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from wtx.manifest import (
 from wtx.snapshot import SnapshotResult
 import wtx.manifest as manifest_module
 import wtx.manifest_files as manifest_files_module
+from wtx.manifest_html import CHUNK_BYTES, html_archive_chunks
 
 
 TZ8 = timezone(timedelta(hours=8))
@@ -216,7 +218,7 @@ def test_verification_detects_exact_modified_file_and_preserves_all_outputs(
     manifest_path = write_manifest_atomic(
         build_manifest(snapshot, exports, summary), exports.root / "manifest.json"
     )
-    assert verify_delivery(manifest_path).ok
+    assert verify_delivery(manifest_path, snapshot_root=snapshot.root).ok
     before = {path.name: path.read_bytes() for path in exports.paths}
 
     exports.csv_path.write_bytes(before["messages.csv"] + b"x")
@@ -253,6 +255,130 @@ def test_manifest_version_must_be_an_integer_not_boolean(tmp_path: Path) -> None
     manifest["manifest_version"] = True
     with pytest.raises(ManifestError, match="manifest write failed"):
         write_manifest_atomic(manifest, exports.root / "manifest.json")
+
+
+def test_snapshot_root_required_for_complete_verification(tmp_path: Path) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    manifest_path = write_manifest_atomic(
+        build_manifest(snapshot, exports, summary), exports.root / "manifest.json"
+    )
+
+    result = verify_delivery(manifest_path)
+
+    assert not result.ok
+    assert result.mismatched_files == ()
+    assert result.diagnostics == ("SNAPSHOT_ROOT_REQUIRED",)
+
+
+def test_html_comment_decoy_cannot_hide_changed_real_archive(tmp_path: Path) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    manifest = build_manifest(snapshot, exports, summary)
+    html = exports.html_path.read_text("utf-8")
+    marker = '<script id="archive-data" type="application/json">'
+    start = html.index(marker) + len(marker)
+    end = html.index("</script>", start)
+    payload = html[start:end]
+    changed = payload.replace("private body two", "different body two", 1)
+    assert changed != payload
+    html = html[:start - len(marker)] + (
+        "<!--" + marker + payload + "</script>-->" + marker + changed
+    ) + html[end:]
+    exports.html_path.write_text(html, "utf-8")
+
+    with pytest.raises(ManifestError, match="manifest inputs disagree"):
+        build_manifest(snapshot, exports, summary)
+
+    manifest["exports"]["messages.html"] = {
+        "sha256": sha256(exports.html_path),
+        "size": exports.html_path.stat().st_size,
+    }
+    manifest_path = write_manifest_atomic(manifest, exports.root / "manifest.json")
+    assert verify_delivery(
+        manifest_path, snapshot_root=snapshot.root
+    ).mismatched_files == ("messages.html",)
+
+
+def test_html_duplicate_archive_id_is_rejected(tmp_path: Path) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    html = exports.html_path.read_text("utf-8")
+    html = html.replace(
+        "</body>",
+        '<script id="archive-data" type="application/json">{}</script></body>',
+        1,
+    )
+    exports.html_path.write_text(html, "utf-8")
+
+    with pytest.raises(ManifestError, match="unsafe export file"):
+        build_manifest(snapshot, exports, summary)
+
+
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        '<!--<script id="archive-data" type="application/json">{}</script>-->',
+        '<![CDATA[<script id="archive-data" type="application/json">{}</script>]]>',
+        '<script>const ignored = `<script id="archive-data" type="application/json">{}</script>',
+    ],
+)
+def test_html_non_dom_decoys_do_not_replace_real_archive(
+    tmp_path: Path, decoy: str
+) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    marker = '<script id="archive-data" type="application/json">'
+    html = exports.html_path.read_text("utf-8").replace(marker, decoy + marker, 1)
+    exports.html_path.write_text(html, "utf-8")
+
+    manifest = build_manifest(snapshot, exports, summary)
+
+    path = write_manifest_atomic(manifest, exports.root / "manifest.json")
+    assert verify_delivery(path, snapshot_root=snapshot.root).ok
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        '<script id="archive-data" type="text/plain">',
+        '<div id="archive-data">',
+    ],
+)
+def test_html_wrong_archive_element_is_rejected(
+    tmp_path: Path, replacement: str
+) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    marker = '<script id="archive-data" type="application/json">'
+    html = exports.html_path.read_text("utf-8").replace(marker, replacement, 1)
+    exports.html_path.write_text(html, "utf-8")
+
+    with pytest.raises(ManifestError, match="unsafe export file"):
+        build_manifest(snapshot, exports, summary)
+
+
+def test_html_unclosed_archive_is_rejected(tmp_path: Path) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    html = exports.html_path.read_text("utf-8").replace("</script>", "", 1)
+    exports.html_path.write_text(html, "utf-8")
+
+    with pytest.raises(ManifestError, match="unsafe export file"):
+        build_manifest(snapshot, exports, summary)
+
+
+def test_html_archive_tokenizer_emits_bounded_chunks() -> None:
+    payload = b"{" + b"x" * (2 * CHUNK_BYTES) + b"}"
+    html = (
+        b"<!doctype html><html><body>"
+        b'<script id="archive-data" type="application/json">'
+        + payload
+        + b"</script></body></html>"
+    )
+
+    class BoundedReader(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            assert 0 < size <= CHUNK_BYTES
+            return super().read(size)
+
+    chunks = list(html_archive_chunks(BoundedReader(html)))
+    assert b"".join(chunks) == payload
+    assert max(map(len, chunks)) <= CHUNK_BYTES
 
 
 def test_verification_recomputes_full_record_parity_even_with_empty_message_id(
@@ -363,7 +489,7 @@ def test_verifier_streams_export_json_without_json_load(
     )
     monkeypatch.setattr(json, "load", lambda *args, **kwargs: pytest.fail("json.load"))
 
-    assert verify_delivery(manifest_path).ok
+    assert verify_delivery(manifest_path, snapshot_root=snapshot.root).ok
 
 
 def test_build_detects_earlier_export_changed_while_later_one_is_analyzed(

@@ -15,13 +15,12 @@ from typing import BinaryIO, Iterable
 from .export_common import EXPORT_FIELDS
 from .export_csv import restore_csv_value
 from .manifest_files import HASH_CHUNK_BYTES, read_verified
+from .manifest_html import html_archive_chunks
 
 
 MIB = 1024 * 1024
 MAX_JSON_VALUE_CHARS = 64 * MIB
 MAX_METADATA_CHARS = MIB
-HTML_START = b'<script id="archive-data" type="application/json">'
-HTML_END = b"</script>"
 MODULUS = 1 << 256
 
 
@@ -221,38 +220,6 @@ def _chunks(source: BinaryIO) -> Iterable[bytes]:
         yield chunk
 
 
-def _html_json_chunks(source: BinaryIO) -> Iterable[bytes]:
-    buffer = b""
-    while True:
-        position = buffer.find(HTML_START)
-        if position >= 0:
-            buffer = buffer[position + len(HTML_START) :]
-            break
-        chunk = source.read(HASH_CHUNK_BYTES)
-        if not chunk:
-            raise ValueError("HTML archive data missing")
-        buffer += chunk
-        position = buffer.find(HTML_START)
-        if position >= 0:
-            buffer = buffer[position + len(HTML_START) :]
-            break
-        if len(buffer) > len(HTML_START):
-            buffer = buffer[-(len(HTML_START) - 1) :]
-    while True:
-        position = buffer.find(HTML_END)
-        if position >= 0:
-            yield buffer[:position]
-            return
-        keep = len(HTML_END) - 1
-        if len(buffer) > keep:
-            yield buffer[:-keep]
-            buffer = buffer[-keep:]
-        chunk = source.read(HASH_CHUNK_BYTES)
-        if not chunk:
-            raise ValueError("HTML archive data truncated")
-        buffer += chunk
-
-
 def _csv_analysis(source: BinaryIO) -> Analysis:
     target = io.TextIOWrapper(source, encoding="utf-8-sig", newline="")
     previous = csv.field_size_limit()
@@ -288,7 +255,7 @@ def analyze(path: Path) -> tuple[str, int, Analysis]:
     elif path.name == "messages.json":
         parser = lambda source: _json_analysis(_chunks(source))
     elif path.name == "messages.html":
-        parser = lambda source: _json_analysis(_html_json_chunks(source))
+        parser = lambda source: _json_analysis(html_archive_chunks(source))
     else:
         raise ValueError("unexpected export name")
     digest, size, analysis = read_verified(path, parser)
