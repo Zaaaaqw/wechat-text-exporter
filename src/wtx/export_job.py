@@ -203,12 +203,17 @@ class ExportJob:
             decoded = self._decoded_paths(snapshot)
             if self._rank(pipeline.phase) < self._rank(PipelinePhase.PARSED):
                 failed_shards = self._decode(snapshot, material, decoded, cancel)
+                decoded_identity = self._decoded_state(
+                    {name: path for name, path in decoded.items() if name not in failed_shards}, cancel
+                )
                 self._advance(pipeline, PipelinePhase.DECODED)
             else:
                 failed_shards = set()
+                decoded_identity = None
             # The access material is not needed by parsing or publication.
             material.clear()
             self._emit(progress, PipelinePhase.DECODED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED))
+            self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
             self._check_cancel(cancel)
 
             adapter = self._schema_adapter
@@ -235,8 +240,10 @@ class ExportJob:
                 index = pipeline.normalize(
                     checked_messages(), cancel_requested=cancel.is_set
                 )
+            self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
             with index:
                 self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count)
+                self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
                 self._check_cancel(cancel)
                 summary = self._summary(index, discovery.version, identity.adapter_version, self.last_diagnostics)
                 self._validate_destinations(request, account_root)
@@ -259,6 +266,7 @@ class ExportJob:
                 )
                 self._advance(pipeline, PipelinePhase.EXPORTED)
                 self._emit(progress, PipelinePhase.EXPORTED, message_count=index.count)
+                self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
                 self._check_cancel(cancel)
                 document = build_manifest(snapshot, exports, summary)
                 manifest = write_manifest_atomic(document, stage / "manifest.json")
@@ -430,6 +438,50 @@ class ExportJob:
             )
             for names in self._database_roles.values() for configured in names
         }
+
+    @staticmethod
+    def _decoded_state(paths: Mapping[str, Path], cancel: Event) -> tuple:
+        ordered = tuple(sorted(paths.items()))
+        def identity() -> tuple:
+            entries = []
+            for name, path in ordered:
+                if cancel.is_set():
+                    raise ExportJobError("CANCELLED")
+                if path.is_symlink():
+                    raise ExportJobError("DECODED_CHANGED")
+                resolved = path.resolve(strict=True)
+                state = resolved.stat()
+                entries.append((name, str(resolved), state.st_dev, state.st_ino,
+                                state.st_size, state.st_mtime_ns, state.st_ctime_ns))
+            return tuple(entries)
+        try:
+            before = identity()
+            hashes = []
+            for _, path in ordered:
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        if cancel.is_set():
+                            raise ExportJobError("CANCELLED")
+                        digest.update(chunk)
+                hashes.append(digest.hexdigest())
+            after = identity()
+            if before != after:
+                raise ExportJobError("DECODED_CHANGED")
+            return tuple(zip(before, hashes))
+        except (OSError, RuntimeError, ValueError) as error:
+            if isinstance(error, ExportJobError) and error.code == "CANCELLED":
+                raise
+            raise ExportJobError("DECODED_CHANGED") from None
+
+    def _verify_decoded(
+        self, decoded: Mapping[str, Path], failed: set[str], expected: tuple | None,
+        cancel: Event,
+    ) -> None:
+        if expected is not None and self._decoded_state(
+            {name: path for name, path in decoded.items() if name not in failed}, cancel
+        ) != expected:
+            raise ExportJobError("DECODED_CHANGED")
 
     def _decode(
         self, snapshot: SnapshotResult, material,

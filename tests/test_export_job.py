@@ -560,6 +560,23 @@ def test_source_change_after_export_is_not_published(tmp_path: Path) -> None:
     assert not tuple(request.export_root.glob(".staging-*"))
 
 
+def test_decoded_database_change_at_progress_boundary_is_not_published(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    source_hash = _hash(storage / "main.db")
+    def progress(event):
+        if event.phase.value == "DECODED":
+            decoded = request.snapshot_root / ".decoded" / "main.db"
+            with sqlite3.connect(decoded) as connection:
+                connection.execute("UPDATE Msg_0a SET body='FORGED' WHERE msg_id='m1'")
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, progress, Event())
+    assert raised.value.code == "DECODED_CHANGED"
+    assert not tuple(request.export_root.glob("run-*"))
+    assert _hash(storage / "main.db") == source_hash
+    assert _hash(request.snapshot_root / "main.db") == source_hash
+    assert all(material.by_relative_path == {} for material in provider.materials)
+
+
 def test_cancel_after_exports_cleans_current_stage_only(tmp_path: Path) -> None:
     job, request, provider, _, _ = _fixture(tmp_path)
     job.run(request, lambda _: None, Event())
