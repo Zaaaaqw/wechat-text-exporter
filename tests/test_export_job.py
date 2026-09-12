@@ -577,6 +577,24 @@ def test_decoded_database_change_at_progress_boundary_is_not_published(tmp_path:
     assert all(material.by_relative_path == {} for material in provider.materials)
 
 
+def test_normalized_index_change_at_parsed_boundary_is_not_published(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    source_hash = _hash(storage / "main.db")
+    def progress(event):
+        if event.phase.value == "PARSED":
+            indexes = tuple((request.working_root / "index").glob("*/normalized.sqlite3"))
+            assert len(indexes) == 1
+            with sqlite3.connect(indexes[0]) as connection:
+                connection.execute("UPDATE messages SET content='FORGED' WHERE message_id='m1'")
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, progress, Event())
+    assert raised.value.code == "INDEX_CHANGED"
+    assert not tuple(request.export_root.glob("run-*"))
+    assert _hash(storage / "main.db") == source_hash
+    assert _hash(request.snapshot_root / "main.db") == source_hash
+    assert all(material.by_relative_path == {} for material in provider.materials)
+
+
 def test_cancel_after_exports_cleans_current_stage_only(tmp_path: Path) -> None:
     job, request, provider, _, _ = _fixture(tmp_path)
     job.run(request, lambda _: None, Event())

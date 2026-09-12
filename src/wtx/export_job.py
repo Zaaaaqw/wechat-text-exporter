@@ -242,7 +242,9 @@ class ExportJob:
                 )
             self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
             with index:
+                self._verify_index(pipeline)
                 self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count)
+                self._verify_index(pipeline)
                 self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
                 self._check_cancel(cancel)
                 summary = self._summary(index, discovery.version, identity.adapter_version, self.last_diagnostics)
@@ -264,18 +266,22 @@ class ExportJob:
                     export_json(index, stage, metadata, cancel_requested=cancel.is_set),
                     export_html(index, stage, metadata, cancel_requested=cancel.is_set),
                 )
+                self._verify_index(pipeline)
                 self._advance(pipeline, PipelinePhase.EXPORTED)
                 self._emit(progress, PipelinePhase.EXPORTED, message_count=index.count)
+                self._verify_index(pipeline)
                 self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
                 self._check_cancel(cancel)
                 document = build_manifest(snapshot, exports, summary)
                 manifest = write_manifest_atomic(document, stage / "manifest.json")
                 self._verify(manifest, snapshot, discovery, cancel)
+                self._verify_index(pipeline)
                 final = root / ("run-" + stage.name.removeprefix(".staging-"))
                 os.replace(stage, final)
                 stage = None
                 published = final
                 self._verify(final / "manifest.json", snapshot, discovery, cancel)
+                self._verify_index(pipeline)
                 self._advance(pipeline, PipelinePhase.VERIFIED)
                 self.last_delivery = final
                 self.last_snapshot = snapshot.root
@@ -482,6 +488,13 @@ class ExportJob:
             {name: path for name, path in decoded.items() if name not in failed}, cancel
         ) != expected:
             raise ExportJobError("DECODED_CHANGED")
+
+    @staticmethod
+    def _verify_index(pipeline: MessagePipeline) -> None:
+        try:
+            pipeline.verify_index()
+        except (PipelineError, OSError):
+            raise ExportJobError("INDEX_CHANGED") from None
 
     def _decode(
         self, snapshot: SnapshotResult, material,

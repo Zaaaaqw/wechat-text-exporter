@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes
 import errno
 import hashlib
@@ -993,6 +993,28 @@ class MessagePipeline:
     @property
     def phase(self) -> PipelinePhase | None:
         return self._checkpoint.phase if self._checkpoint else None
+
+    def verify_index(self) -> None:
+        """Recheck the published index against this job's immutable checkpoint."""
+        expected = self._checkpoint
+        if expected is None or expected.index_sha256 is None:
+            raise CheckpointError("normalized index is unavailable")
+        try:
+            def file_identity() -> tuple:
+                info = self.index_path.stat()
+                return (info.st_dev, info.st_ino, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns)
+            before = file_identity()
+            if self._load_checkpoint() != expected:
+                raise CheckpointError("checkpoint changed during export")
+            with closing(self._validated_connection(expected)):
+                pass
+            if (file_identity() != before
+                    or _sha256_file(self.index_path) != expected.index_sha256
+                    or self._load_checkpoint() != expected):
+                raise CheckpointError("normalized index changed during export")
+        except OSError:
+            raise CheckpointError("normalized index inspection failed") from None
 
     def initialize(self) -> PipelinePhase:
         if self._checkpoint is None:
