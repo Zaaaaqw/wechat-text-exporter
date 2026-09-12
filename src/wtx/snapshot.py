@@ -169,13 +169,22 @@ class SnapshotService:
         source_root = Path(source)
         try:
             current_files = SnapshotService.enumerate_files(source_root)
-            current = {
+            expected_hashes = dict(result.source_hashes)
+            if {
+                path.relative_to(source_root).as_posix() for path in current_files
+            } != set(expected_hashes):
+                return False
+            before = _source_identities(current_files, Event())
+            current_hashes = {
                 path.relative_to(source_root).as_posix(): _sha256_file(path)
                 for path in current_files
             }
+            if not _source_paths_match(source_root, current_files):
+                return False
+            after = _source_identities(current_files, Event())
         except (OSError, SnapshotError):
             return False
-        return current == dict(result.source_hashes)
+        return before == after and current_hashes == expected_hashes
 
     def _copy_and_hash(
         self, source_path: Path, target_path: Path, cancel: Event

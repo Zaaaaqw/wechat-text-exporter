@@ -13,6 +13,7 @@ from wtx.snapshot import (
     MANIFEST_NAME,
     MIB,
     SnapshotError,
+    SnapshotResult,
     SnapshotService,
 )
 
@@ -432,3 +433,42 @@ def test_verify_source_unchanged_detects_changes_and_new_database_files(tmp_path
     (source / "contact" / "contact.db").write_bytes(b"contact database")
     (source / "message" / "new.db").write_bytes(b"new")
     assert not SnapshotService.verify_source_unchanged(result, source)
+
+
+def test_verify_source_unchanged_detects_removed_file_and_bad_expected_hash(tmp_path):
+    source = tmp_path / "db_storage"
+    _database_tree(source)
+    result = _service().create(_discovery(source), tmp_path / "snapshot", Event())
+    hashes = dict(result.source_hashes)
+    hashes["contact/contact.db"] = "0" * 64
+
+    assert not SnapshotService.verify_source_unchanged(
+        SnapshotResult(result.root, result.files, hashes), source
+    )
+    (source / "contact" / "contact.db").unlink()
+    assert not SnapshotService.verify_source_unchanged(result, source)
+
+
+def test_verify_source_unchanged_rejects_cross_file_mutation_during_last_hash(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "db_storage"
+    source.mkdir()
+    first = source / "a.db"
+    second = source / "b.db"
+    first.write_bytes(b"first database")
+    second.write_bytes(b"second database")
+    result = _service().create(_discovery(source), tmp_path / "snapshot", Event())
+    original = snapshot_module._sha256_file
+    hashed = []
+
+    def mutate_first_when_hashing_second(path, event=None):
+        hashed.append(path)
+        if path == second:
+            first.write_bytes(b"changed during later hash")
+        return original(path, event)
+
+    monkeypatch.setattr(snapshot_module, "_sha256_file", mutate_first_when_hashing_second)
+
+    assert not SnapshotService.verify_source_unchanged(result, source)
+    assert hashed == [first, second]
