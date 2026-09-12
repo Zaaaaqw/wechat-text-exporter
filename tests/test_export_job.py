@@ -46,7 +46,8 @@ def _adapter() -> Wechat411363Adapter:
     )
 
 
-def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False, contacts: bool = True) -> None:
+def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False,
+                        contacts: bool = True, empty_messages: bool = False) -> None:
     plain = path.with_suffix(".plain")
     connection = sqlite3.connect(plain)
     try:
@@ -65,11 +66,12 @@ def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False,
         connection.execute("INSERT INTO members VALUES ('room@chatroom','bob','群内小鲍')")
         if messages:
             connection.execute("CREATE TABLE Msg_0a (msg_id TEXT, talker TEXT, sender TEXT, create_time INTEGER, type INTEGER, subtype INTEGER, is_sender INTEGER, body BLOB)")
-            connection.executemany("INSERT INTO Msg_0a VALUES (?,?,?,?,?,?,?,?)", [
-                ("m1", "alice", "alice", 1700000000, 1, 0, 0, "你好"),
-                ("m2", "room@chatroom", "bob", 1700000001, 1, 0, 0, "群聊正文"),
-                ("m3", "alice", "self", 1700000002, 1, 0, 1, "再见"),
-            ])
+            if not empty_messages:
+                connection.executemany("INSERT INTO Msg_0a VALUES (?,?,?,?,?,?,?,?)", [
+                    ("m1", "alice", "alice", 1700000000, 1, 0, 0, "你好"),
+                    ("m2", "room@chatroom", "bob", 1700000001, 1, 0, 0, "群聊正文"),
+                    ("m3", "alice", "self", 1700000002, 1, 0, 1, "再见"),
+                ])
         connection.commit()
     finally:
         connection.close()
@@ -112,11 +114,13 @@ class Provider:
 
 
 def _fixture(tmp_path: Path, *, bad_shard: bool = False, running: bool = False, wal: bool = False,
-             corrupt_cipher: bool = False, main_messages: bool = True, contacts: bool = True):
+             corrupt_cipher: bool = False, main_messages: bool = True, contacts: bool = True,
+             empty_messages: bool = False):
     account = tmp_path / "account"
     storage = account / "db_storage"
     storage.mkdir(parents=True)
-    _encrypted_database(storage / "main.db", wal=wal, messages=main_messages, contacts=contacts)
+    _encrypted_database(storage / "main.db", wal=wal, messages=main_messages,
+                        contacts=contacts, empty_messages=empty_messages)
     paths = ["db_storage/main.db"]
     if bad_shard:
         _encrypted_database(storage / "bad.db", messages=False)
@@ -232,7 +236,7 @@ def test_all_message_shards_bad_stops_without_final_delivery(tmp_path: Path) -> 
     assert provider.materials[0].by_relative_path == {}
 
 
-def test_no_effective_text_rows_stops_without_final_delivery(tmp_path: Path) -> None:
+def test_media_only_message_shard_exports_verified_empty_archive(tmp_path: Path) -> None:
     from dataclasses import replace
     job, request, provider, _, _ = _fixture(tmp_path)
     assert job._schema_adapter is not None and job._schema_adapter.message is not None
@@ -240,11 +244,25 @@ def test_no_effective_text_rows_stops_without_final_delivery(tmp_path: Path) -> 
         job._schema_adapter,
         message=replace(job._schema_adapter.message, content_rules=(("2", "0", "plain"),)),
     )
-    with pytest.raises(ExportJobError) as raised:
-        job.run(request, lambda _: None, Event())
-    assert raised.value.code == "ALL_SHARDS_FAILED"
-    assert not tuple(request.export_root.glob("run-*"))
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 0
+    assert summary.single_conversation_count == summary.group_conversation_count == 0
+    assert summary.earliest is summary.latest is None
+    assert job.last_delivery is not None
+    assert verify_delivery(job.last_delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
+    assert json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"] == []
+    assert json.loads((job.last_delivery / "manifest.json").read_text("utf-8"))["summary"]["total_message_count"] == 0
     assert provider.materials[0].by_relative_path == {}
+
+
+def test_empty_message_table_exports_verified_zero_count(tmp_path: Path) -> None:
+    job, request, _, _, _ = _fixture(tmp_path, empty_messages=True, bad_shard=True)
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 0
+    assert any(item.code == "SCHEMA_UNSUPPORTED" for item in summary.diagnostics)
+    assert job.last_delivery is not None
+    assert verify_delivery(job.last_delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
+    assert json.loads((job.last_delivery / "manifest.json").read_text("utf-8"))["summary"]["total_message_count"] == 0
 
 
 def test_missing_contact_table_falls_back_to_stable_id_with_quality_warning(tmp_path: Path) -> None:

@@ -199,6 +199,19 @@ def test_diagnostics_are_populated_as_lazy_iterator_advances(tmp_path: Path) -> 
     assert len(result.diagnostics) == 1
 
 
+def test_empty_valid_shard_counts_as_success_but_bad_schema_does_not(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.db"
+    bad = tmp_path / "bad.db"
+    _make_shard(empty, {"Msg_0a": []})
+    _make_shard(bad, {"Other": []})
+    result = iter_text_messages([empty, bad], CONTACTS, ADAPTER)
+    assert list(result.messages) == []
+    assert result.successful_shards == ["empty.db"]
+    assert [(item.relative_path, item.code) for item in result.diagnostics] == [
+        ("bad.db", "SCHEMA_UNSUPPORTED")
+    ]
+
+
 def test_oversized_decompressed_field_isolated_to_its_shard(tmp_path: Path) -> None:
     oversized = tmp_path / "oversized.db"
     good = tmp_path / "good.db"

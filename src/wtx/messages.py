@@ -68,6 +68,7 @@ class ShardDiagnostic:
 class MessageParseResult(NamedTuple):
     messages: Iterator[MessageRecord]
     diagnostics: list[ShardDiagnostic]
+    successful_shards: list[str]
 
 
 def _bounded_bytes(value: object) -> bytes:
@@ -372,6 +373,7 @@ def iter_text_messages(
         sorted((Path(path) for path in shard_paths), key=lambda path: str(path))
     )
     diagnostics: list[ShardDiagnostic] = []
+    successful_shards: list[str] = []
 
     def generate() -> Iterator[MessageRecord]:
         try:
@@ -388,6 +390,7 @@ def iter_text_messages(
         for path in paths:
             try:
                 yield from _iter_shard(path, contacts, profile, adapter, diagnostics)
+                successful_shards.append(path.name)
             except (sqlite3.DatabaseError, OSError):
                 diagnostics.append(
                     ShardDiagnostic(path.name, "SHARD_UNREADABLE", "DATABASE_ERROR")
@@ -401,4 +404,4 @@ def iter_text_messages(
                     )
                 )
 
-    return MessageParseResult(generate(), diagnostics)
+    return MessageParseResult(generate(), diagnostics, successful_shards)

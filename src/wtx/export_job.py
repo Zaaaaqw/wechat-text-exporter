@@ -209,12 +209,9 @@ class ExportJob:
                 parsed = iter_text_messages(message_paths, contacts, adapter)
 
                 def checked_messages():
-                    count = 0
-                    for record in parsed.messages:
-                        count += 1
-                        yield record
+                    yield from parsed.messages
                     self.last_diagnostics = (*self.last_diagnostics, *parsed.diagnostics)
-                    if count == 0:
+                    if not parsed.successful_shards:
                         raise ExportJobError("ALL_SHARDS_FAILED", self.last_diagnostics)
                     self._save_diagnostics(pipeline, identity, self.last_diagnostics)
 
@@ -222,8 +219,6 @@ class ExportJob:
                     checked_messages(), cancel_requested=cancel.is_set
                 )
             with index:
-                if index.count == 0:
-                    raise ExportJobError("ALL_SHARDS_FAILED", self.last_diagnostics)
                 self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count)
                 self._check_cancel(cancel)
                 summary = self._summary(index, discovery.version, identity.adapter_version, self.last_diagnostics)
