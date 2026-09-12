@@ -320,7 +320,7 @@ def verify_delivery(
 
     path = Path(os.path.abspath(manifest_path))
     try:
-        _, _, document = read_verified(
+        manifest_digest, manifest_size, document = read_verified(
             path, _manifest_document, maximum=MAX_MANIFEST_BYTES
         )
     except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
@@ -369,33 +369,28 @@ def verify_delivery(
                 mismatches.append(name)
         except (OSError, ValueError, UnicodeError, csv.Error):
             mismatches.append(name)
-    mismatches.extend(
-        batch_mismatches(
-            (
-                name,
-                path.parent / name,
-                exports[name]["sha256"],
-                exports[name]["size"],
-            )
-            for name in EXPORT_NAMES
-        )
+    final_entries = [(path.name, path, manifest_digest, manifest_size)]
+    final_entries.extend(
+        (name, path.parent / name, exports[name]["sha256"], exports[name]["size"])
+        for name in EXPORT_NAMES
     )
     if snapshot_root is not None:
         root = Path(os.path.abspath(snapshot_root))
-        mismatches.extend(
-            batch_mismatches(
-                (
-                    name,
-                    root.joinpath(*safe_relative(name)),
-                    sources[name]["sha256"],
-                    sources[name]["size"],
-                )
-                for name in sources
+        final_entries.extend(
+            (
+                name,
+                root.joinpath(*safe_relative(name)),
+                sources[name]["sha256"],
+                sources[name]["size"],
             )
+            for name in sources
         )
+    mismatches.extend(batch_mismatches(final_entries))
     found = set(mismatches)
-    ordered = tuple(name for name in EXPORT_NAMES if name in found) + tuple(
-        name for name in sources if name in found
+    ordered = (
+        ((path.name,) if path.name in found else ())
+        + tuple(name for name in EXPORT_NAMES if name in found)
+        + tuple(name for name in sources if name in found)
     )
     diagnostics = () if not ordered else ("integrity or parity mismatch",)
     if snapshot_root is None:

@@ -10,6 +10,13 @@ CHUNK_BYTES = 1024 * 1024
 MAX_OUTER_BYTES = 16 * CHUNK_BYTES
 MAX_TAG_BYTES = 64 * 1024
 _SCRIPT_END = b"</script>"
+_VOID = frozenset(
+    ("area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+     "meta", "param", "source", "track", "wbr")
+)
+_RAW_TEXT = frozenset(
+    ("style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")
+)
 
 
 class _Input:
@@ -130,7 +137,8 @@ def html_archive_chunks(source: BinaryIO) -> Iterator[bytes]:
 
     stream = _Input(source)
     outer_bytes = 0
-    html_open = body_open = body_closed = html_closed = False
+    stack: list[str] = []
+    saw_html = saw_body = closed_html = False
     archive_count = 0
 
     def spend(count: int) -> None:
@@ -159,52 +167,65 @@ def html_archive_chunks(source: BinaryIO) -> Iterator[bytes]:
         token = stream.tag()
         spend(len(token))
         if token.lower() == b"<!doctype html>":
-            if html_open or body_open:
+            if saw_html or stack:
                 raise ValueError("misplaced HTML declaration")
             continue
         kind, tag, attrs = _parse_tag(token)
         if kind == "end":
-            if tag == "body":
-                if not body_open or body_closed:
-                    raise ValueError("invalid HTML body")
-                body_open, body_closed = False, True
-            elif tag == "html":
-                if not html_open or not body_closed or html_closed:
-                    raise ValueError("invalid HTML root")
-                html_open, html_closed = False, True
-            elif tag == "script":
-                raise ValueError("unmatched HTML script")
+            if not stack or stack[-1] != tag:
+                raise ValueError("unbalanced HTML element")
+            if tag == "html":
+                if not saw_body:
+                    raise ValueError("HTML body missing")
+                closed_html = True
+            stack.pop()
             continue
-        if html_closed:
+        if closed_html:
             raise ValueError("trailing HTML element")
         if tag == "html":
-            if html_open or body_open or body_closed or kind != "start":
+            if stack or saw_html or kind != "start":
                 raise ValueError("invalid HTML root")
-            html_open = True
+            saw_html = True
+        elif tag == "head":
+            if stack != ["html"] or saw_body or kind != "start":
+                raise ValueError("invalid HTML head")
         elif tag == "body":
-            if not html_open or body_open or body_closed or kind != "start":
+            if stack != ["html"] or saw_body or kind != "start":
                 raise ValueError("invalid HTML body")
-            body_open = True
+            saw_body = True
+        elif not stack or (saw_body and "body" not in stack):
+            raise ValueError("HTML element outside document body")
+        if tag == "plaintext":
+            raise ValueError("unsupported HTML raw-text element")
         ids = [value for key, value in attrs if key == "id"]
         if len(ids) > 1:
             raise ValueError("duplicate HTML id attribute")
         is_archive = ids == ["archive-data"]
-        if is_archive:
+        in_template = "template" in stack
+        if is_archive and not in_template:
             archive_count += 1
             types = [value for key, value in attrs if key == "type"]
             if (
                 archive_count != 1
                 or tag != "script"
                 or kind != "start"
-                or not body_open
+                or "body" not in stack
                 or types != ["application/json"]
                 or any(key == "src" for key, _value in attrs)
             ):
                 raise ValueError("invalid HTML archive element")
+        if kind == "empty" and tag not in _VOID:
+            raise ValueError("invalid empty HTML element")
+        if tag not in _VOID:
+            stack.append(tag)
+        if is_archive and not in_template:
             yield from stream.until(_SCRIPT_END)
+            stack.pop()
         elif tag == "script":
-            if kind != "start":
-                raise ValueError("invalid HTML script")
             skip(_SCRIPT_END)
-    if archive_count != 1 or not body_closed or not html_closed:
+            stack.pop()
+        elif tag in _RAW_TEXT:
+            skip(("</" + tag + ">").encode("ascii"))
+            stack.pop()
+    if archive_count != 1 or not saw_html or not saw_body or not closed_html or stack:
         raise ValueError("HTML archive structure incomplete")

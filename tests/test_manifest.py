@@ -318,6 +318,9 @@ def test_html_duplicate_archive_id_is_rejected(tmp_path: Path) -> None:
         '<!--<script id="archive-data" type="application/json">{}</script>-->',
         '<![CDATA[<script id="archive-data" type="application/json">{}</script>]]>',
         '<script>const ignored = `<script id="archive-data" type="application/json">{}</script>',
+        '<template><script id="archive-data" type="application/json">{}</script></template>',
+        '<style><script id="archive-data" type="application/json">{}</script></style>',
+        '<textarea><script id="archive-data" type="application/json">{}</script></textarea>',
     ],
 )
 def test_html_non_dom_decoys_do_not_replace_real_archive(
@@ -379,6 +382,68 @@ def test_html_archive_tokenizer_emits_bounded_chunks() -> None:
     chunks = list(html_archive_chunks(BoundedReader(html)))
     assert b"".join(chunks) == payload
     assert max(map(len, chunks)) <= CHUNK_BYTES
+
+
+@pytest.mark.parametrize("wrapper", ["template", "style", "textarea"])
+def test_html_inert_or_raw_wrapper_cannot_supply_live_archive(
+    tmp_path: Path, wrapper: str
+) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    manifest = build_manifest(snapshot, exports, summary)
+    marker = '<script id="archive-data" type="application/json">'
+    html = exports.html_path.read_text("utf-8").replace(
+        marker, f"<{wrapper}>" + marker, 1
+    ).replace("</script>", f"</script></{wrapper}>", 1)
+    exports.html_path.write_text(html, "utf-8")
+
+    with pytest.raises(ManifestError, match="unsafe export file"):
+        build_manifest(snapshot, exports, summary)
+
+    manifest["exports"]["messages.html"] = {
+        "sha256": sha256(exports.html_path),
+        "size": exports.html_path.stat().st_size,
+    }
+    path = write_manifest_atomic(manifest, exports.root / "manifest.json")
+    assert verify_delivery(path, snapshot_root=snapshot.root).mismatched_files == (
+        "messages.html",
+    )
+
+
+def test_html_uppercase_nested_live_archive_is_accepted(tmp_path: Path) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    marker = '<script id="archive-data" type="application/json">'
+    html = exports.html_path.read_text("utf-8").replace(
+        marker,
+        '<SECTION><DIV><SCRIPT TYPE="application/json" ID="archive-data">',
+        1,
+    ).replace("</script>", "</SCRIPT></DIV></SECTION>", 1)
+    exports.html_path.write_text(html, "utf-8")
+
+    manifest = build_manifest(snapshot, exports, summary)
+    path = write_manifest_atomic(manifest, exports.root / "manifest.json")
+    assert verify_delivery(path, snapshot_root=snapshot.root).ok
+
+
+def test_csv_formula_protection_is_part_of_verified_format(tmp_path: Path) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    manifest = build_manifest(snapshot, exports, summary)
+    original = exports.csv_path.read_bytes()
+    assert b"'=private formula body" in original
+    exports.csv_path.write_bytes(original.replace(
+        b"'=private formula body", b"=private formula body", 1
+    ))
+
+    with pytest.raises(ManifestError, match="unsafe export file"):
+        build_manifest(snapshot, exports, summary)
+
+    manifest["exports"]["messages.csv"] = {
+        "sha256": sha256(exports.csv_path),
+        "size": exports.csv_path.stat().st_size,
+    }
+    path = write_manifest_atomic(manifest, exports.root / "manifest.json")
+    assert verify_delivery(path, snapshot_root=snapshot.root).mismatched_files == (
+        "messages.csv",
+    )
 
 
 def test_verification_recomputes_full_record_parity_even_with_empty_message_id(
@@ -528,6 +593,58 @@ def test_verify_detects_earlier_export_changed_during_later_analysis(
     result = verify_delivery(manifest_path)
 
     assert result.mismatched_files == ("messages.csv",)
+
+
+def test_verify_detects_manifest_mutation_during_export_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    path = write_manifest_atomic(
+        build_manifest(snapshot, exports, summary), exports.root / "manifest.json"
+    )
+    real_analyze = manifest_module.analyze
+
+    def racing_analyze(export_path: Path):
+        result = real_analyze(export_path)
+        if export_path.name == "messages.json":
+            with path.open("ab") as target:
+                target.write(b"INVALID")
+        return result
+
+    monkeypatch.setattr(manifest_module, "analyze", racing_analyze)
+
+    result = verify_delivery(path, snapshot_root=snapshot.root)
+
+    assert result.mismatched_files == ("manifest.json",)
+    assert not result.ok
+
+
+def test_verify_final_gate_brackets_exports_and_sources_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot, exports, summary = delivery(tmp_path)
+    path = write_manifest_atomic(
+        build_manifest(snapshot, exports, summary), exports.root / "manifest.json"
+    )
+    real_read = manifest_files_module.read_verified
+    changed = False
+
+    def racing_read(file_path: Path, parser=None, *, maximum=manifest_files_module.MAX_EXPORT_BYTES):
+        nonlocal changed
+        result = real_read(file_path, parser, maximum=maximum)
+        if file_path.name == "message.db" and parser is None and not changed:
+            changed = True
+            with exports.csv_path.open("ab") as target:
+                target.write(b"INVALID")
+        return result
+
+    monkeypatch.setattr(manifest_files_module, "read_verified", racing_read)
+
+    result = verify_delivery(path, snapshot_root=snapshot.root)
+
+    assert changed
+    assert result.mismatched_files == ("messages.csv",)
+    assert not result.ok
 
 
 def test_batch_gate_detects_earlier_file_changed_during_final_hash_pass(

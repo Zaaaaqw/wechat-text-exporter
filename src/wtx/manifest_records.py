@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import BinaryIO, Iterable
 
 from .export_common import EXPORT_FIELDS
-from .export_csv import restore_csv_value
+from .export_csv import neutralize_csv_value, restore_csv_value
 from .manifest_files import HASH_CHUNK_BYTES, read_verified
 from .manifest_html import html_archive_chunks
 
@@ -232,7 +232,13 @@ def _csv_analysis(source: BinaryIO) -> Analysis:
         for row in reader:
             if None in row or any(value is None for value in row.values()):
                 raise ValueError("invalid CSV row")
-            result.add({key: restore_csv_value(value) for key, value in row.items()})
+            restored = {key: restore_csv_value(value) for key, value in row.items()}
+            if any(
+                neutralize_csv_value(restored[key]) != value
+                for key, value in row.items()
+            ):
+                raise ValueError("noncanonical CSV cell")
+            result.add(restored)
         return result.finish()
     finally:
         csv.field_size_limit(previous)
