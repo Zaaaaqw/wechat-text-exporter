@@ -1,0 +1,334 @@
+"""Synthetic, end-to-end contracts for the export orchestration boundary."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+from threading import Event
+
+import pytest
+
+from fixture_factory import (
+    _add_reserved_bytes, _encrypt_wal_bytes, encrypt_database_bytes,
+    FIXTURE_SECRET,
+)
+from wtx.access_model import AccessMaterial
+from wtx.discovery import DiscoveryResult
+from wtx.manifest import verify_delivery
+from wtx.manifest_models import ManifestError
+from wtx.privacy import SecretBytes
+from wtx.schema import DatabaseRole, TableAdapter, Wechat411363Adapter, Wechat411363MessageAdapter
+from wtx.snapshot import SnapshotService
+from wtx.sqlcipher import Wechat411363Adapter as CipherAdapter
+from wtx.export_job import ExportJob, ExportJobError, ExportRequest, ProgressStatus
+
+
+def _adapter() -> Wechat411363Adapter:
+    return Wechat411363Adapter(
+        (
+            TableAdapter(DatabaseRole.CONTACTS, (("stable_id", "user_id"), ("nickname", "nick"),
+                ("remark", "note"), ("alias", "handle"), ("deleted", "is_deleted"))),
+            TableAdapter(DatabaseRole.GROUP_MEMBERS, (("group_id", "room_id"),
+                ("member_id", "user_id"), ("display_name", "room_name"))),
+            TableAdapter(DatabaseRole.MESSAGES, (("message_id", "msg_id"),
+                ("conversation_id", "talker"), ("sender_id", "sender"),
+                ("sent_at", "create_time"), ("message_type", "type"),
+                ("message_subtype", "subtype"), ("direction", "is_sender"),
+                ("content", "body"))),
+        ),
+        message=Wechat411363MessageAdapter(
+            content_rules=(("1", "0", "plain"),),
+            direction_rules=(("0", "incoming"), ("1", "outgoing")),
+            local_account_id="self",
+        ),
+    )
+
+
+def _encrypted_database(path: Path, *, messages: bool = True, wal: bool = False) -> None:
+    plain = path.with_suffix(".plain")
+    connection = sqlite3.connect(plain)
+    try:
+        connection.execute("PRAGMA page_size=4096")
+        connection.execute("VACUUM")
+        connection.execute("CREATE TABLE people (user_id TEXT, nick TEXT, note TEXT, handle TEXT, is_deleted INTEGER)")
+        connection.execute("CREATE TABLE members (room_id TEXT, user_id TEXT, room_name TEXT)")
+        connection.executemany("INSERT INTO people VALUES (?,?,?,?,?)", [
+            ("alice", "艾丽丝", "", "", 0),
+            ("bob", "鲍勃", "", "", 0),
+            ("room@chatroom", "项目群", "", "", 0),
+            ("self", "我", "", "", 0),
+        ])
+        connection.execute("INSERT INTO members VALUES ('room@chatroom','bob','群内小鲍')")
+        if messages:
+            connection.execute("CREATE TABLE Msg_0a (msg_id TEXT, talker TEXT, sender TEXT, create_time INTEGER, type INTEGER, subtype INTEGER, is_sender INTEGER, body BLOB)")
+            connection.executemany("INSERT INTO Msg_0a VALUES (?,?,?,?,?,?,?,?)", [
+                ("m1", "alice", "alice", 1700000000, 1, 0, 0, "你好"),
+                ("m2", "room@chatroom", "bob", 1700000001, 1, 0, 0, "群聊正文"),
+                ("m3", "alice", "self", 1700000002, 1, 0, 1, "再见"),
+            ])
+        connection.commit()
+    finally:
+        connection.close()
+    _add_reserved_bytes(plain, CipherAdapter.parameters.reserve_size)
+    if wal:
+        connection = sqlite3.connect(plain)
+        try:
+            assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            connection.execute(
+                "INSERT INTO Msg_0a VALUES (?,?,?,?,?,?,?,?)",
+                ("m4", "alice", "alice", 1700000003, 1, 0, 0, "仅在WAL"),
+            )
+            connection.commit()
+            main_plain = plain.read_bytes()
+            wal_plain = plain.with_name(plain.name + "-wal").read_bytes()
+        finally:
+            connection.close()
+        salt = bytes(range(16, 32))
+        path.write_bytes(encrypt_database_bytes(
+            main_plain, FIXTURE_SECRET, CipherAdapter.parameters, salt=salt
+        ))
+        path.with_name(path.name + "-wal").write_bytes(_encrypt_wal_bytes(
+            wal_plain, FIXTURE_SECRET, CipherAdapter.parameters, salt
+        ))
+    else:
+        path.write_bytes(encrypt_database_bytes(plain.read_bytes(), FIXTURE_SECRET, CipherAdapter.parameters))
+    plain.unlink()
+
+
+class Provider:
+    def __init__(self, paths: tuple[str, ...]) -> None:
+        self.paths = paths
+        self.materials: list[AccessMaterial] = []
+
+    def collect(self, discovery: DiscoveryResult, cancel: Event) -> AccessMaterial:
+        result = AccessMaterial({name: SecretBytes(FIXTURE_SECRET) for name in self.paths})
+        self.materials.append(result)
+        return result
+
+
+def _fixture(tmp_path: Path, *, bad_shard: bool = False, running: bool = False, wal: bool = False):
+    account = tmp_path / "account"
+    storage = account / "db_storage"
+    storage.mkdir(parents=True)
+    _encrypted_database(storage / "main.db", wal=wal)
+    paths = ["db_storage/main.db"]
+    if bad_shard:
+        _encrypted_database(storage / "bad.db", messages=False)
+        paths.append("db_storage/bad.db")
+    discovery = DiscoveryResult(Path("Weixin.exe"), "4.1.13.63", 123, "account", account, storage)
+    provider = Provider(tuple(paths))
+    role_paths = {
+        DatabaseRole.CONTACTS: ("main.db",),
+        DatabaseRole.GROUP_MEMBERS: ("main.db",),
+        DatabaseRole.MESSAGES: ("main.db",) + (("bad.db",) if bad_shard else ()),
+    }
+    job = ExportJob(
+        discover=lambda _request: discovery,
+        access_provider=provider,
+        snapshot_service=SnapshotService(process_names=lambda: ("weixin.exe",) if running else ()),
+        schema_adapter=_adapter(),
+        cipher_parameters=CipherAdapter.parameters,
+        database_roles=role_paths,
+        synthetic_fixture=True,
+    )
+    request = ExportRequest(tmp_path / "work", tmp_path / "snapshot", tmp_path / "exports")
+    return job, request, provider, storage, discovery
+
+
+def _hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_synthetic_complete_export_and_source_unchanged(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    before = _hash(storage / "main.db")
+    events = []
+    summary = job.run(request, events.append, Event())
+    assert [event.phase.value for event in events] == [
+        "DISCOVERED", "ACCESS_READY", "SNAPSHOT_READY", "DECODED",
+        "PARSED", "EXPORTED", "VERIFIED",
+    ]
+    assert events[-2].status is ProgressStatus.STAGED
+    assert events[-1].status is ProgressStatus.VERIFIED
+    assert summary.total_message_count == 3
+    assert summary.single_conversation_count == 1
+    assert summary.group_conversation_count == 1
+    assert _hash(storage / "main.db") == before
+    assert provider.materials[0].by_relative_path == {}
+    delivery = job.last_delivery
+    assert delivery is not None and delivery.is_dir()
+    assert {path.name for path in delivery.iterdir() if path.name.startswith("messages.")} == {
+        "messages.csv", "messages.json", "messages.html",
+    }
+    assert verify_delivery(delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
+    assert json.loads((delivery / "messages.json").read_text("utf-8"))["messages"][1]["sender_name"] == "群内小鲍"
+
+
+def test_profile_is_unvalidated_without_synthetic_boundary(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path)
+    job.synthetic_fixture = False
+    with pytest.raises(ExportJobError, match="PROFILE_UNVALIDATED"):
+        job.run(request, lambda _: None, Event())
+    assert provider.materials == []
+
+
+def test_verified_flags_without_acceptance_document_still_fail_closed(tmp_path: Path) -> None:
+    from dataclasses import replace
+    job, request, provider, _, _ = _fixture(tmp_path)
+    job.synthetic_fixture = False
+    assert job._schema_adapter is not None and job._schema_adapter.message is not None
+    job._schema_adapter = replace(
+        job._schema_adapter, real_database_verified=True,
+        message=replace(job._schema_adapter.message, real_database_verified=True),
+    )
+    job._validation_report = tmp_path / "missing-acceptance.md"
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "PROFILE_UNVALIDATED"
+    assert provider.materials == []
+
+
+def test_partial_shard_diagnostics_prevent_verified_publication(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path, bad_shard=True)
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "PARTIAL_SHARDS"
+    assert any(item.code == "SCHEMA_UNSUPPORTED" for item in raised.value.diagnostics)
+    assert provider.materials[0].by_relative_path == {}
+    assert not tuple(request.export_root.glob("run-*"))
+
+
+def test_cancel_clears_material_and_keeps_old_delivery(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path)
+    job.run(request, lambda _: None, Event())
+    old = job.last_delivery
+    cancel = Event()
+    def progress(event):
+        if event.phase.value == "SNAPSHOT_READY":
+            cancel.set()
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, progress, cancel)
+    assert raised.value.code == "CANCELLED"
+    assert old is not None and (old / "manifest.json").is_file()
+    assert all(material.by_relative_path == {} for material in provider.materials)
+    assert not tuple(request.export_root.glob(".staging-*"))
+
+
+def test_valid_snapshot_reused_when_process_running_after_restart(tmp_path: Path) -> None:
+    first, request, _, storage, discovery = _fixture(tmp_path)
+    first.run(request, lambda _: None, Event())
+    old_snapshot_hash = _hash(request.snapshot_root / "main.db")
+    provider = Provider(("db_storage/main.db",))
+    second = ExportJob(
+        discover=lambda _request: discovery,
+        access_provider=provider,
+        snapshot_service=SnapshotService(process_names=lambda: ("weixin.exe",)),
+        schema_adapter=_adapter(), cipher_parameters=CipherAdapter.parameters,
+        database_roles={DatabaseRole.CONTACTS: ("main.db",), DatabaseRole.GROUP_MEMBERS: ("main.db",), DatabaseRole.MESSAGES: ("main.db",)},
+        synthetic_fixture=True,
+    )
+    second.run(request, lambda _: None, Event())
+    assert _hash(request.snapshot_root / "main.db") == old_snapshot_hash == _hash(storage / "main.db")
+    assert second.last_delivery is not None
+
+
+def test_wal_only_message_flows_into_all_exports(tmp_path: Path) -> None:
+    job, request, _, storage, _ = _fixture(tmp_path, wal=True)
+    before = {path.name: _hash(path) for path in storage.iterdir()}
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 4
+    assert job.last_delivery is not None
+    rows = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"]
+    assert rows[-1]["content"] == "仅在WAL"
+    assert {path.name: _hash(path) for path in storage.iterdir()} == before
+
+
+def test_manifest_failure_preserves_previous_verified_run_and_clears_material(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path)
+    job.run(request, lambda _: None, Event())
+    old = job.last_delivery
+    assert old is not None
+    def fail(*_args):
+        raise ManifestError("synthetic manifest failure")
+    monkeypatch.setattr("wtx.export_job.build_manifest", fail)
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "MANIFEST_FAILED"
+    assert job.last_delivery == old
+    assert verify_delivery(old / "manifest.json", snapshot_root=request.snapshot_root).ok
+    assert len(tuple(request.export_root.glob("run-*"))) == 1
+    assert not tuple(request.export_root.glob(".staging-*"))
+    assert all(material.by_relative_path == {} for material in provider.materials)
+
+
+def test_exception_during_decode_clears_material(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path)
+    def fail(*_args):
+        raise RuntimeError("synthetic decoder failure")
+    job._decoder = fail
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "JOB_FAILED"
+    assert provider.materials[0].by_relative_path == {}
+    assert not tuple(request.export_root.glob("run-*"))
+
+
+def test_source_change_after_export_is_not_published(tmp_path: Path) -> None:
+    job, request, _, storage, _ = _fixture(tmp_path)
+    def progress(event):
+        if event.phase.value == "EXPORTED":
+            (storage / "main.db").write_bytes(b"changed")
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, progress, Event())
+    assert raised.value.code == "SOURCE_CHANGED"
+    assert not tuple(request.export_root.glob("run-*"))
+    assert not tuple(request.export_root.glob(".staging-*"))
+
+
+def test_cancel_after_exports_cleans_current_stage_only(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path)
+    job.run(request, lambda _: None, Event())
+    old = job.last_delivery
+    cancel = Event()
+    def progress(event):
+        if event.phase.value == "EXPORTED":
+            cancel.set()
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, progress, cancel)
+    assert raised.value.code == "CANCELLED"
+    assert not tuple(request.export_root.glob(".staging-*"))
+    assert tuple(request.export_root.glob("run-*")) == (old,)
+    assert all(material.by_relative_path == {} for material in provider.materials)
+
+
+def test_failed_postpublication_verification_quarantines_new_run(tmp_path: Path) -> None:
+    job, request, _, _, _ = _fixture(tmp_path)
+    original = job._verify
+    calls = 0
+    def verify(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ExportJobError("VERIFICATION_FAILED")
+        return original(*args)
+    job._verify = verify
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "VERIFICATION_FAILED"
+    assert not tuple(request.export_root.glob("run-*"))
+    assert job.last_delivery is None
+
+
+def test_ambiguous_account_stops_before_material_collection(tmp_path: Path) -> None:
+    job, request, provider, _, _ = _fixture(tmp_path)
+    from wtx.discovery import DiscoveryError
+    job._discover = lambda _request: (_ for _ in ()).throw(DiscoveryError("AMBIGUOUS_ACCOUNT"))
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "AMBIGUOUS_ACCOUNT"
+    assert provider.materials == []

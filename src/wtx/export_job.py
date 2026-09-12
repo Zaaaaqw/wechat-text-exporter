@@ -1,0 +1,430 @@
+"""Run one account's snapshot-to-delivery export as a recoverable job.
+
+No production 4.1.13.63 cipher/schema profile is enabled before real-machine
+validation. Synthetic fixture injection is deliberately explicit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
+import os
+from pathlib import Path
+import sys
+from threading import Event
+from typing import Callable, Mapping, Sequence
+from uuid import uuid4
+
+from .access import provider_for
+from .access_model import AccessMaterialProvider, AccessOutcome
+from .contacts import load_contact_directory
+from .discovery import DiscoveryError, DiscoveryResult, discover_current_account
+from .discovery_sources import CurrentUserConfigSource, CurrentUserRegistrySource
+from .discovery_windows import WindowsProcessSource
+from .export_common import ExportError
+from .export_csv import export_csv
+from .export_html import export_html
+from .export_json import export_json
+from .manifest import build_manifest, verify_delivery, write_manifest_atomic
+from .manifest_models import ExportResult, ExportSummary, ManifestError
+from .messages import ShardDiagnostic, iter_text_messages
+from .pipeline import (
+    InputIdentity, MessagePipeline, NormalizedIndex, PipelineCancelled,
+    PipelineError, PipelinePhase,
+)
+from .schema import DatabaseRole, Wechat411363Adapter
+from .snapshot import SnapshotError, SnapshotResult, SnapshotService
+from .sqlcipher import CipherParameters, DecodeError, Wechat411363Adapter as CipherAdapter, decode_database
+
+
+@dataclass(frozen=True)
+class ExportRequest:
+    working_root: Path
+    snapshot_root: Path
+    export_root: Path
+    manual_account_root: Path | None = None
+    wait_for_exit: Callable[[Event], None] | None = None
+
+
+class ProgressStatus(str, Enum):
+    COMPLETE = "complete"
+    STAGED = "staged"
+    VERIFIED = "verified"
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    phase: PipelinePhase
+    status: ProgressStatus = ProgressStatus.COMPLETE
+    resumed: bool = False
+    message_count: int = 0
+
+
+class ExportJobError(RuntimeError):
+    """A fixed public code; never forwards a source path or secret-bearing cause."""
+
+    def __init__(
+        self, code: str, diagnostics: Sequence[ShardDiagnostic] = (),
+        cleanup_failures: Sequence[str] = (),
+    ) -> None:
+        self.code = code
+        self.diagnostics = tuple(diagnostics)
+        self.cleanup_failures = tuple(cleanup_failures)
+        super().__init__(code)
+
+
+def _default_discover(request: ExportRequest) -> DiscoveryResult:
+    return discover_current_account(
+        WindowsProcessSource(), CurrentUserConfigSource(),
+        CurrentUserRegistrySource(), manual_path=request.manual_account_root,
+    )
+
+
+def _safe_relative_database(value: str) -> Path:
+    path = Path(value)
+    if (
+        not value or path.is_absolute() or ".." in path.parts
+        or not path.name.casefold().endswith(".db")
+    ):
+        raise ExportJobError("DATABASE_ROLE_INVALID")
+    return path
+
+
+class ExportJob:
+    """Coordinate independently tested components without retaining chat rows."""
+
+    def __init__(
+        self,
+        *,
+        discover: Callable[[ExportRequest], DiscoveryResult] | None = None,
+        access_provider: AccessMaterialProvider | None = None,
+        snapshot_service: SnapshotService | None = None,
+        schema_adapter: Wechat411363Adapter | None = None,
+        cipher_parameters: CipherParameters | None = None,
+        database_roles: Mapping[DatabaseRole, Sequence[str]] | None = None,
+        decoder: Callable[[Path, Path, bytes, CipherParameters, Event], None] = decode_database,
+        synthetic_fixture: bool = False,
+        validation_report: Path | None = None,
+    ) -> None:
+        self._discover = discover or _default_discover
+        self._access_provider = access_provider
+        self._snapshot_service = snapshot_service or SnapshotService()
+        self._schema_adapter = schema_adapter
+        self._cipher_parameters = cipher_parameters or CipherAdapter.parameters
+        self._database_roles = {
+            role: tuple(_safe_relative_database(name).as_posix() for name in names)
+            for role, names in (database_roles or {}).items()
+        }
+        self._decoder = decoder
+        self.synthetic_fixture = synthetic_fixture
+        self._validation_report = validation_report
+        self.last_delivery: Path | None = None
+        self.last_diagnostics: tuple[ShardDiagnostic, ...] = ()
+        self.last_cleanup_failures: tuple[str, ...] = ()
+
+    def run(
+        self,
+        request: ExportRequest,
+        progress: Callable[[ProgressEvent], None],
+        cancel: Event,
+    ) -> ExportSummary:
+        """Return a summary only after staged and published delivery both verify."""
+
+        material = None
+        stage: Path | None = None
+        published: Path | None = None
+        succeeded = False
+        pipeline: MessagePipeline | None = None
+        self.last_diagnostics = ()
+        self.last_cleanup_failures = ()
+        try:
+            self._require_profile()
+            self._check_cancel(cancel)
+            discovery = self._discover(request)
+            if discovery.version != "4.1.13.63" or not discovery.account_id:
+                raise ExportJobError("UNSUPPORTED_VERSION")
+            account_root = discovery.account_root.resolve()
+            if (
+                account_root.name.casefold() != discovery.account_id.casefold()
+                or discovery.db_storage.resolve() != account_root / "db_storage"
+            ):
+                raise ExportJobError("ACCOUNT_MISMATCH")
+            self._emit(progress, PipelinePhase.DISCOVERED)
+            self._check_cancel(cancel)
+
+            provider = self._access_provider or provider_for(discovery.version)
+            material = provider.collect(discovery, cancel)
+            if material.outcome is not AccessOutcome.READY:
+                raise ExportJobError(
+                    "CANCELLED" if material.outcome is AccessOutcome.CANCELLED
+                    else "ACCESS_NOT_READY"
+                )
+            self._emit(progress, PipelinePhase.ACCESS_READY)
+            self._check_cancel(cancel)
+
+            if request.wait_for_exit is not None:
+                request.wait_for_exit(cancel)
+            snapshot = self._snapshot_service.create(discovery, request.snapshot_root, cancel)
+            self._check_snapshot_mapping(snapshot)
+            self._emit(progress, PipelinePhase.SNAPSHOT_READY)
+            self._check_cancel(cancel)
+
+            identity = InputIdentity(
+                discovery.version,
+                material.adapter_version,
+                tuple(sorted(snapshot.source_hashes.items())),
+            )
+            pipeline = MessagePipeline(
+                Path(request.working_root) / "index" / identity.digest(), identity
+            )
+            prior = pipeline.phase
+            pipeline.initialize()
+            self._advance(pipeline, PipelinePhase.ACCESS_READY)
+            self._advance(pipeline, PipelinePhase.SNAPSHOT_READY)
+            decoded = self._decoded_paths(snapshot)
+            if self._rank(pipeline.phase) < self._rank(PipelinePhase.PARSED):
+                self._decode(snapshot, material, decoded, cancel)
+                self._advance(pipeline, PipelinePhase.DECODED)
+            # The access material is not needed by parsing or publication.
+            material.clear()
+            self._emit(progress, PipelinePhase.DECODED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED))
+            self._check_cancel(cancel)
+
+            adapter = self._schema_adapter
+            assert adapter is not None  # _require_profile checks this.
+            if self._rank(pipeline.phase) >= self._rank(PipelinePhase.PARSED):
+                index = pipeline.normalize((), cancel_requested=cancel.is_set)
+            else:
+                contact_paths = {
+                    role: decoded[self._database_roles[role][0]]
+                    for role in (DatabaseRole.CONTACTS, DatabaseRole.GROUP_MEMBERS)
+                    if self._database_roles.get(role)
+                }
+                contacts = load_contact_directory(contact_paths, adapter)
+                message_paths = (
+                    decoded[name]
+                    for name in self._database_roles[DatabaseRole.MESSAGES]
+                )
+                parsed = iter_text_messages(message_paths, contacts, adapter)
+
+                def checked_messages():
+                    yield from parsed.messages
+                    if parsed.diagnostics:
+                        self.last_diagnostics = tuple(parsed.diagnostics)
+                        raise ExportJobError("PARTIAL_SHARDS", parsed.diagnostics)
+
+                index = pipeline.normalize(
+                    checked_messages(), cancel_requested=cancel.is_set
+                )
+            with index:
+                self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count)
+                self._check_cancel(cancel)
+                summary = self._summary(index, discovery.version, identity.adapter_version)
+                root = Path(os.path.abspath(request.export_root))
+                root.mkdir(parents=True, exist_ok=True)
+                stage = root / (".staging-" + uuid4().hex)
+                stage.mkdir()
+                metadata = {
+                    "application_version": discovery.version,
+                    "adapter_version": identity.adapter_version,
+                }
+                exports = ExportResult(
+                    export_csv(index, stage, cancel_requested=cancel.is_set),
+                    export_json(index, stage, metadata, cancel_requested=cancel.is_set),
+                    export_html(index, stage, metadata, cancel_requested=cancel.is_set),
+                )
+                self._advance(pipeline, PipelinePhase.EXPORTED)
+                self._emit(progress, PipelinePhase.EXPORTED, message_count=index.count)
+                self._check_cancel(cancel)
+                document = build_manifest(snapshot, exports, summary)
+                manifest = write_manifest_atomic(document, stage / "manifest.json")
+                self._verify(manifest, snapshot, discovery, cancel)
+                final = root / ("run-" + stage.name.removeprefix(".staging-"))
+                os.replace(stage, final)
+                stage = None
+                published = final
+                self._verify(final / "manifest.json", snapshot, discovery, cancel)
+                self._advance(pipeline, PipelinePhase.VERIFIED)
+                self.last_delivery = final
+                self._emit(progress, PipelinePhase.VERIFIED, message_count=index.count)
+                succeeded = True
+                return summary
+        except ExportJobError:
+            raise
+        except (DiscoveryError, SnapshotError, DecodeError) as error:
+            raise ExportJobError(error.code) from None
+        except PipelineCancelled:
+            raise ExportJobError("CANCELLED") from None
+        except ManifestError:
+            raise ExportJobError("MANIFEST_FAILED") from None
+        except ExportError:
+            raise ExportJobError("EXPORT_FAILED") from None
+        except PipelineError:
+            raise ExportJobError("PIPELINE_FAILED") from None
+        except (OSError, ValueError):
+            raise ExportJobError("JOB_FAILED") from None
+        except Exception:
+            raise ExportJobError("JOB_FAILED") from None
+        finally:
+            if material is not None:
+                material.clear()
+            failures: list[str] = []
+            if stage is not None:
+                failures.extend(self._discard_stage(stage))
+            if published is not None and not succeeded:
+                quarantine = published.with_name(".failed-" + published.name.removeprefix("run-"))
+                try:
+                    os.replace(published, quarantine)
+                    failures.extend(self._discard_stage(quarantine))
+                except OSError:
+                    failures.append(published.name)
+            if failures:
+                self.last_cleanup_failures = tuple(failures)
+                active_error = sys.exc_info()[1]
+                if isinstance(active_error, ExportJobError):
+                    active_error.cleanup_failures = self.last_cleanup_failures
+
+    def _require_profile(self) -> None:
+        adapter = self._schema_adapter
+        if adapter is None or adapter.message is None or not self._database_roles:
+            raise ExportJobError("PROFILE_UNVALIDATED")
+        if not self.synthetic_fixture:
+            report = self._validation_report or (
+                Path(__file__).resolve().parents[2]
+                / "docs" / "validation" / "4.1.13.63-acceptance.md"
+            )
+            try:
+                evidence = report.read_text("utf-8")
+            except (OSError, UnicodeError):
+                evidence = ""
+            lines = {line.strip() for line in evidence.splitlines()}
+            markers = {
+                "- production_profile: verified",
+                "- cipher: pass",
+                "- schema: pass",
+                "- messages: pass",
+            }
+            if not (
+                adapter.real_database_verified
+                and adapter.message.real_database_verified
+                and markers.issubset(lines)
+            ):
+                raise ExportJobError("PROFILE_UNVALIDATED")
+        if DatabaseRole.MESSAGES not in self._database_roles or not self._database_roles[DatabaseRole.MESSAGES]:
+            raise ExportJobError("PROFILE_UNVALIDATED")
+
+    def _check_snapshot_mapping(self, snapshot: SnapshotResult) -> None:
+        databases = [name.casefold() for name in snapshot.source_hashes if name.casefold().endswith(".db")]
+        mapped = [name.casefold() for values in self._database_roles.values() for name in values]
+        if set(databases) != set(mapped) or len(databases) != len(set(databases)):
+            raise ExportJobError("DATABASE_ROLE_INCOMPLETE")
+
+    def _decoded_paths(self, snapshot: SnapshotResult) -> dict[str, Path]:
+        actual = {
+            name.casefold(): name
+            for name in snapshot.source_hashes if name.casefold().endswith(".db")
+        }
+        return {
+            configured: (
+                snapshot.root.joinpath(*Path(actual[configured.casefold()]).parts).parent
+                / ".decoded" / Path(actual[configured.casefold()]).name
+            )
+            for names in self._database_roles.values() for configured in names
+        }
+
+    def _decode(
+        self, snapshot: SnapshotResult, material,
+        decoded: Mapping[str, Path], cancel: Event,
+    ) -> None:
+        secrets = {
+            name.casefold(): value
+            for name, value in material.by_relative_path.items()
+        }
+        for relative, target in sorted(decoded.items()):
+            self._check_cancel(cancel)
+            source = snapshot.root.joinpath(*Path(relative).parts)
+            access_name = (Path("db_storage") / relative).as_posix()
+            secret = secrets.get(access_name.casefold())
+            if secret is None:
+                raise ExportJobError("ACCESS_MATERIAL_INCOMPLETE")
+            with secret as active:
+                self._decoder(
+                    source, target, active.reveal(), self._cipher_parameters, cancel
+                )
+
+    @staticmethod
+    def _summary(
+        index: NormalizedIndex, application_version: str, adapter_version: str
+    ) -> ExportSummary:
+        direct: set[str] = set()
+        groups: set[str] = set()
+        earliest: datetime | None = None
+        latest: datetime | None = None
+        count = 0
+        for row in index.iter_messages():
+            target = groups if row.conversation_type.value == "group" else direct
+            target.add(row.conversation_id)
+            earliest = row.sent_at if earliest is None else min(earliest, row.sent_at)
+            latest = row.sent_at if latest is None else max(latest, row.sent_at)
+            count += 1
+        return ExportSummary(
+            application_version, adapter_version, len(direct), len(groups),
+            count, earliest, latest,
+        )
+
+    def _verify(
+        self, manifest: Path, snapshot: SnapshotResult,
+        discovery: DiscoveryResult, cancel: Event,
+    ) -> None:
+        self._check_cancel(cancel)
+        verification = verify_delivery(manifest, snapshot_root=snapshot.root)
+        if not verification.ok:
+            raise ExportJobError("VERIFICATION_FAILED")
+        if not SnapshotService.verify_source_unchanged(snapshot, discovery.db_storage):
+            raise ExportJobError("SOURCE_CHANGED")
+        self._check_cancel(cancel)
+
+    @staticmethod
+    def _rank(phase: PipelinePhase | None) -> int:
+        return -1 if phase is None else tuple(PipelinePhase).index(phase)
+
+    def _advance(self, pipeline: MessagePipeline, phase: PipelinePhase) -> None:
+        if self._rank(pipeline.phase) < self._rank(phase):
+            pipeline.advance(phase)
+
+    @staticmethod
+    def _check_cancel(cancel: Event) -> None:
+        if cancel.is_set():
+            raise ExportJobError("CANCELLED")
+
+    @staticmethod
+    def _emit(
+        progress: Callable[[ProgressEvent], None], phase: PipelinePhase,
+        *, resumed: bool = False, message_count: int = 0,
+    ) -> None:
+        try:
+            status = (
+                ProgressStatus.STAGED if phase is PipelinePhase.EXPORTED
+                else ProgressStatus.VERIFIED if phase is PipelinePhase.VERIFIED
+                else ProgressStatus.COMPLETE
+            )
+            progress(ProgressEvent(phase, status, resumed, message_count))
+        except Exception:
+            # A presentation callback cannot invalidate an already verified run.
+            pass
+
+    @staticmethod
+    def _discard_stage(stage: Path) -> tuple[str, ...]:
+        """Remove only a new, single-level staging directory owned by this run."""
+        if not stage.name.startswith((".staging-", ".failed-")) or stage.is_symlink():
+            return (stage.name,)
+        try:
+            for entry in stage.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    return (entry.name,)
+                entry.unlink()
+            stage.rmdir()
+        except OSError:
+            return (stage.name,)
+        return ()
