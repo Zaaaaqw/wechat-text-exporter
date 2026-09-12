@@ -92,6 +92,15 @@ def _safe_relative_database(value: str) -> Path:
     return path
 
 
+def _paths_overlap(first: Path, second: Path) -> bool:
+    left, right = os.path.normcase(str(first)), os.path.normcase(str(second))
+    try:
+        common = os.path.commonpath((left, right))
+    except ValueError:  # Different Windows drives cannot overlap.
+        return False
+    return common in (left, right)
+
+
 class ExportJob:
     """Coordinate independently tested components without retaining chat rows."""
 
@@ -151,6 +160,7 @@ class ExportJob:
                 or discovery.db_storage.resolve() != account_root / "db_storage"
             ):
                 raise ExportJobError("ACCOUNT_MISMATCH")
+            self._validate_destinations(request, account_root)
             self._emit(progress, PipelinePhase.DISCOVERED)
             self._check_cancel(cancel)
 
@@ -166,6 +176,7 @@ class ExportJob:
 
             if request.wait_for_exit is not None:
                 request.wait_for_exit(cancel)
+            self._validate_destinations(request, account_root)
             snapshot = self._snapshot_service.create(discovery, request.snapshot_root, cancel)
             self._check_snapshot_mapping(snapshot)
             self._emit(progress, PipelinePhase.SNAPSHOT_READY)
@@ -176,6 +187,7 @@ class ExportJob:
                 material.adapter_version,
                 tuple(sorted(snapshot.source_hashes.items())),
             )
+            self._validate_destinations(request, account_root)
             pipeline = MessagePipeline(
                 Path(request.working_root) / "index" / identity.digest(), identity
             )
@@ -222,6 +234,7 @@ class ExportJob:
                 self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count)
                 self._check_cancel(cancel)
                 summary = self._summary(index, discovery.version, identity.adapter_version, self.last_diagnostics)
+                self._validate_destinations(request, account_root)
                 root = Path(os.path.abspath(request.export_root))
                 root.mkdir(parents=True, exist_ok=True)
                 stage = root / (".staging-" + uuid4().hex)
@@ -325,6 +338,26 @@ class ExportJob:
         if set(databases) != set(mapped) or len(databases) != len(set(databases)):
             raise ExportJobError("DATABASE_ROLE_INCOMPLETE")
 
+    @staticmethod
+    def _validate_destinations(request: ExportRequest, account_root: Path) -> None:
+        try:
+            source = account_root.resolve(strict=True)
+            destinations = tuple(
+                Path(path).resolve(strict=False) for path in (
+                    request.working_root, request.snapshot_root, request.export_root
+                )
+            )
+            if any(_paths_overlap(source, path) for path in destinations):
+                raise ExportJobError("INVALID_DESTINATION")
+            if any(
+                _paths_overlap(left, right)
+                for index, left in enumerate(destinations)
+                for right in destinations[index + 1:]
+            ):
+                raise ExportJobError("INVALID_DESTINATION")
+        except (OSError, RuntimeError, ValueError):
+            raise ExportJobError("INVALID_DESTINATION") from None
+
     def _decoded_paths(self, snapshot: SnapshotResult) -> dict[str, Path]:
         actual = {
             name.casefold(): name
@@ -365,7 +398,8 @@ class ExportJob:
                     )
                 except DecodeError as error:
                     if relative not in message_only or error.code not in {
-                        "TRUNCATED_PAGE", "INTEGRITY_CHECK_FAILED", "WAL_TRUNCATED",
+                        "TRUNCATED_PAGE", "AUTHENTICATION_FAILED",
+                        "INTEGRITY_CHECK_FAILED", "WAL_TRUNCATED",
                         "WAL_HEADER_INVALID", "WAL_CHECKSUM_FAILED", "WAL_PAGE_INVALID",
                         "WAL_SALT_MISMATCH", "WAL_AUTHENTICATION_FAILED",
                     }:

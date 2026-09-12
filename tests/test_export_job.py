@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
 from threading import Event
@@ -177,6 +178,68 @@ def test_synthetic_complete_export_and_source_unchanged(tmp_path: Path) -> None:
     assert json.loads((delivery / "messages.json").read_text("utf-8"))["messages"][1]["sender_name"] == "群内小鲍"
 
 
+@pytest.mark.parametrize("destination", ("working_root", "snapshot_root", "export_root"))
+def test_destination_inside_source_tree_rejected_before_any_write(
+    tmp_path: Path, destination: str,
+) -> None:
+    job, request, provider, storage, discovery = _fixture(tmp_path)
+    before = tuple((path.relative_to(discovery.account_root).as_posix(), _hash(path))
+                   for path in discovery.account_root.rglob("*") if path.is_file())
+    unsafe = storage / "nested" / destination
+    request = replace(request, **{destination: unsafe})
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "INVALID_DESTINATION"
+    assert provider.materials == []
+    assert not unsafe.exists()
+    assert before == tuple((path.relative_to(discovery.account_root).as_posix(), _hash(path))
+                           for path in discovery.account_root.rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("destination", ("working_root", "snapshot_root", "export_root"))
+def test_destination_alias_into_source_tree_rejected(
+    tmp_path: Path, destination: str,
+) -> None:
+    job, request, provider, storage, discovery = _fixture(tmp_path)
+    alias = tmp_path / "source-alias"
+    try:
+        alias.symlink_to(storage, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    request = replace(request, **{destination: alias / "nested"})
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "INVALID_DESTINATION"
+    assert provider.materials == []
+    assert not (storage / "nested").exists()
+
+
+def test_lexical_alias_into_source_tree_rejected_without_symlink_support(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    alias = storage / ".." / "db_storage" / "nested"
+    request = replace(request, export_root=alias)
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "INVALID_DESTINATION"
+    assert provider.materials == []
+    assert not (storage / "nested").exists()
+
+
+@pytest.mark.parametrize("destination", ("snapshot_root", "export_root"))
+def test_destination_roots_must_not_overlap(
+    tmp_path: Path, destination: str,
+) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path)
+    request = replace(request, **{destination: request.working_root / "nested"})
+    before = _hash(storage / "main.db")
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "INVALID_DESTINATION"
+    assert provider.materials == []
+    assert _hash(storage / "main.db") == before
+    assert not request.working_root.exists()
+
+
 def test_profile_is_unvalidated_without_synthetic_boundary(tmp_path: Path) -> None:
     job, request, provider, _, _ = _fixture(tmp_path)
     job.synthetic_fixture = False
@@ -224,6 +287,22 @@ def test_partial_encrypted_shard_reports_omission_and_verifies_remaining_rows(tm
     assert job.last_delivery is not None
     metadata = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["metadata"]
     assert any(item["code"] == "SHARD_DECODE_FAILED" for item in metadata["diagnostics"])
+    assert provider.materials[0].by_relative_path == {}
+
+
+def test_hmac_damaged_message_only_shard_isolated_with_diagnostic(tmp_path: Path) -> None:
+    job, request, provider, storage, _ = _fixture(tmp_path, bad_shard=True)
+    with (storage / "bad.db").open("r+b") as stream:
+        stream.seek(100)
+        original = stream.read(1)
+        stream.seek(100)
+        stream.write(bytes([original[0] ^ 1]))
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert any(item.code == "SHARD_DECODE_FAILED" and item.detail == "AUTHENTICATION_FAILED"
+               for item in summary.diagnostics)
+    assert job.last_delivery is not None
+    assert verify_delivery(job.last_delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
     assert provider.materials[0].by_relative_path == {}
 
 
