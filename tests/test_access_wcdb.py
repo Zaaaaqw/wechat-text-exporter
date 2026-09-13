@@ -5,7 +5,15 @@ from pathlib import Path
 from threading import Event
 
 import wtx.access as access
-from wtx.access import AccessOutcome, ReadableRegion, Wechat411363AccessProvider
+from wtx.access import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_ELAPSED_SECONDS,
+    DEFAULT_MAX_SCAN_BYTES,
+    MAX_REGION_BYTES,
+    AccessOutcome,
+    ReadableRegion,
+    Wechat411363AccessProvider,
+)
 from wtx.access_model import AccessMaterial
 from wtx.access_wcdb import (
     MAX_ENCODED_CIPHER_BYTES,
@@ -53,17 +61,18 @@ def _object_memory(secret: bytes) -> bytes:
     node_address = BASE + 0x100
     config_address = BASE + 0x200
     data_address = BASE + 0x3A0
-    literal = b"prefix:" + b"x'" + secret.hex().encode("ascii") + b"':suffix"
+    salt = bytes(range(16))
+    literal = (
+        b"prefix:" + b"x'" + secret.hex().encode("ascii")
+        + salt.hex().encode("ascii") + b"':suffix"
+    )
     encoded = _encode(literal)
     memory[marker_address - BASE : marker_address - BASE + len(WCDB_CONFIG_MARKER)] = WCDB_CONFIG_MARKER
-    struct.pack_into("<QQQ", memory, node_address - BASE, marker_address, len(WCDB_CONFIG_MARKER), config_address)
-    struct.pack_into(
-        "<QQ",
-        memory,
-        config_address - BASE + WCDB_CIPHER_OBJECT_OFFSET,
-        data_address,
-        len(encoded),
-    )
+    struct.pack_into("<Q", memory, node_address - BASE + 0x10, marker_address)
+    struct.pack_into("<Q", memory, node_address - BASE + 0x18, len(WCDB_CONFIG_MARKER))
+    struct.pack_into("<Q", memory, node_address - BASE + 0x28, config_address)
+    struct.pack_into("<Q", memory, config_address - BASE + WCDB_CIPHER_OBJECT_OFFSET + 0x08, data_address)
+    struct.pack_into("<Q", memory, config_address - BASE + WCDB_CIPHER_OBJECT_OFFSET + 0x10, len(encoded))
     memory[data_address - BASE : data_address - BASE + len(encoded)] = encoded
     return bytes(memory)
 
@@ -120,7 +129,13 @@ def test_profile_mask_and_literal_decoder_are_exact_and_mutable():
         "d2c7442458020000004889442450488b450048844c2448488944254048584c24"
     )
     secret = bytes(range(32))
-    encoded = bytearray(_encode(b"noise x'" + secret.hex().encode("ascii") + b"' tail"))
+    salt = bytes(range(16))
+    encoded = bytearray(
+        _encode(
+            b"noise x'" + secret.hex().encode("ascii")
+            + salt.hex().encode("ascii") + b"' tail"
+        )
+    )
 
     candidates = decode_cipher_literals(encoded)
 
@@ -159,13 +174,16 @@ def test_all_candidate_processes_are_scanned_until_material_is_found(tmp_path):
     expected = b"z" * 32
     database = discovery.db_storage / "Contact.db"
     database.write_bytes(_page(expected))
-    source = MultiProcessSource({101: b"no marker", 202: _object_memory(expected)})
+    source = MultiProcessSource(
+        {101: b"no marker", 202: _object_memory(expected), 303: b"unused"}
+    )
 
     material = Wechat411363AccessProvider(source, _verify, chunk_size=41).collect(discovery, Event())
 
     assert material.outcome is AccessOutcome.READY
     assert [pid for pid, _mask in source.open_calls] == [101, 202]
-    assert all(process.closed for process in source.processes.values())
+    assert source.processes[101].closed and source.processes[202].closed
+    assert not source.processes[303].closed
 
 
 def test_zero_verified_keys_is_typed_not_ready(tmp_path):
@@ -264,6 +282,32 @@ def test_windows_source_candidate_pid_order_is_injected_and_path_bound():
              (20, Path(r"C:\Other\Weixin.exe")),
              (10, Path(r"C:\Fixture\Weixin.exe")))
         ),
+        working_set_reader=lambda pid: {10: 200, 30: 100, 40: 300}[pid],
     )
 
-    assert source.candidate_pids(discovery) == (30, 10, 40)
+    assert source.candidate_pids(discovery) == (40, 10, 30)
+
+
+def test_production_scan_profile_covers_large_main_processes():
+    assert DEFAULT_CHUNK_SIZE == 2 * 1024 * 1024
+    assert DEFAULT_MAX_SCAN_BYTES >= 2 * 1024 * 1024 * 1024
+    assert DEFAULT_MAX_ELAPSED_SECONDS >= 60
+    assert MAX_REGION_BYTES == 500 * 1024 * 1024
+
+
+def test_single_oversized_region_is_skipped_without_reading(tmp_path):
+    class OversizedProcess(MemoryProcess):
+        def readable_regions(self):
+            return (ReadableRegion(BASE, MAX_REGION_BYTES + 1),)
+
+        def read(self, address, size):
+            raise AssertionError("oversized region must not be read")
+
+    source = MultiProcessSource({101: b""})
+    source.processes[101] = OversizedProcess(b"")
+
+    material = Wechat411363AccessProvider(source, _verify).collect(
+        _discovery(tmp_path), Event()
+    )
+
+    assert material.outcome is AccessOutcome.MATERIAL_NOT_FOUND

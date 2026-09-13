@@ -24,6 +24,7 @@ from .access_records import (
     CipherRecordScanner as _CipherRecordScanner,
 )
 from .access_profile import (
+    database_relative_paths,
     merge_process_materials,
     read_object_candidates,
     verify_object_candidates,
@@ -43,13 +44,13 @@ PROCESS_VM_WRITE = 0x0020
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 ALLOWED_PROCESS_ACCESS = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION
-DEFAULT_CHUNK_SIZE = 256 * 1024
-DEFAULT_MAX_SCAN_BYTES = 256 * 1024 * 1024
-DEFAULT_MAX_ELAPSED_SECONDS = 30.0
+DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024
+DEFAULT_MAX_SCAN_BYTES = 2 * 1024 * 1024 * 1024
+DEFAULT_MAX_ELAPSED_SECONDS = 120.0
 DATABASE_HEADER_BYTES = 4096
-OBJECT_SCAN_TAIL_BYTES = 32 * 1024 * 1024
 MAX_POINTER_READ_BYTES = 4 * 1024 * 1024
 MAX_READABLE_REGIONS = 65536
+MAX_REGION_BYTES = 500 * 1024 * 1024
 
 
 class UnsupportedVersionError(RuntimeError):
@@ -112,6 +113,10 @@ class Wechat411363AccessProvider:
         if cancel.is_set():
             return _interrupted(AccessOutcome.CANCELLED, "COLLECTION_CANCELLED")
         materials = []
+        expected_paths = set(
+            database_relative_paths(discovery.db_storage, discovery.account_root)
+        )
+        verified_paths = set()
         for pid in self._candidate_pids(discovery):
             if cancel.is_set():
                 _clear_materials(materials)
@@ -132,6 +137,9 @@ class Wechat411363AccessProvider:
                 _clear_materials(materials)
                 return material
             materials.append(material)
+            verified_paths.update(material.by_relative_path)
+            if expected_paths and expected_paths <= verified_paths:
+                break
         return merge_process_materials(materials)
 
     def _candidate_pids(self, discovery: DiscoveryResult) -> Tuple[int, ...]:
@@ -164,7 +172,6 @@ class Wechat411363AccessProvider:
         object_scanner = WcdbObjectScanner()
         scanned_regions = []
         scanned_bytes = 0
-        object_found_at = None
         stop_scan = False
         try:
             started = self._clock()
@@ -176,7 +183,8 @@ class Wechat411363AccessProvider:
                             AccessOutcome.SCAN_LIMIT_REACHED,
                             "REGION_LIMIT_REACHED",
                         )
-                    scanned_regions.append(region)
+                    if region.size <= MAX_REGION_BYTES:
+                        scanned_regions.append(region)
                 for region in tuple(scanned_regions):
                     offset = 0
                     while offset < region.size:
@@ -232,11 +240,6 @@ class Wechat411363AccessProvider:
                         object_scanner.feed(
                             region.address + offset - len(payload), payload
                         )
-                        if object_scanner.config_pointers():
-                            if object_found_at is None:
-                                object_found_at = scanned_bytes
-                            elif scanned_bytes - object_found_at >= OBJECT_SCAN_TAIL_BYTES:
-                                stop_scan = True
                         batch = list(scanner.feed(payload))
                         try:
                             for index, (raw_path, candidate) in enumerate(batch):

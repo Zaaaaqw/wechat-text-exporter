@@ -47,7 +47,9 @@ def read_object_candidates(
         interruption = runtime_check()
         if interruption is not None:
             return candidates, consumed, interruption
-        descriptor = read_exact(config_pointer + WCDB_CIPHER_OBJECT_OFFSET, 16)
+        descriptor = read_exact(
+            config_pointer + WCDB_CIPHER_OBJECT_OFFSET + 0x08, 16
+        )
         value = unpack_cipher_value(descriptor) if descriptor is not None else None
         if value is None:
             continue
@@ -79,15 +81,28 @@ def verify_object_candidates(
     fingerprints,
     diagnostics,
 ):
-    databases = _database_files(discovery.db_storage, discovery.account_root)
+    interruption = runtime_check()
+    if interruption is not None:
+        return interruption
+    databases, interruption = _database_files(
+        discovery.db_storage, discovery.account_root, runtime_check
+    )
+    if interruption is not None:
+        return interruption
     matches = {relative_path: [] for _path, relative_path in databases}
     pages = []
     for database, relative_path in databases:
+        interruption = runtime_check()
+        if interruption is not None:
+            return interruption
         try:
             with database.open("rb") as stream:
                 pages.append((stream.read(DATABASE_HEADER_BYTES), relative_path))
         except OSError:
             continue
+        interruption = runtime_check()
+        if interruption is not None:
+            return interruption
     for candidate in candidates:
         for page, relative_path in pages:
             interruption = runtime_check()
@@ -151,47 +166,57 @@ def merge_process_materials(materials):
     return AccessMaterial({}, diagnostics=first.diagnostics, outcome=first.outcome)
 
 
-def _database_files(db_storage, account_root):
+def database_relative_paths(db_storage, account_root):
+    files, _interruption = _database_files(db_storage, account_root, lambda: None)
+    return tuple(relative_path for _path, relative_path in files)
+
+
+def _database_files(db_storage, account_root, runtime_check):
     try:
         root = Path(account_root).resolve(strict=True)
         storage = Path(db_storage).resolve(strict=True)
         storage.relative_to(root)
     except (OSError, RuntimeError, ValueError):
-        return ()
+        return (), None
     results = []
     stack = [storage]
     visited = 0
     while stack and visited < MAX_DATABASE_FILES:
+        interruption = runtime_check()
+        if interruption is not None:
+            return (), interruption
         directory = stack.pop()
         try:
-            entries = sorted(
-                os.scandir(directory), key=lambda item: item.name.casefold()
-            )
+            entries = os.scandir(directory)
         except OSError:
             continue
-        for entry in entries:
-            visited += 1
-            if visited > MAX_DATABASE_FILES:
-                break
-            try:
-                if entry.is_symlink():
+        with entries:
+            for entry in entries:
+                interruption = runtime_check()
+                if interruption is not None:
+                    return (), interruption
+                visited += 1
+                if visited > MAX_DATABASE_FILES:
+                    break
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                        continue
+                    if not entry.is_file(
+                        follow_symlinks=False
+                    ) or not entry.name.casefold().endswith(".db"):
+                        continue
+                    state = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(state.st_mode):
+                        continue
+                    resolved = Path(entry.path).resolve(strict=True)
+                    relative = resolved.relative_to(root).as_posix()
+                except (OSError, RuntimeError, ValueError):
                     continue
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append(Path(entry.path))
-                    continue
-                if not entry.is_file(
-                    follow_symlinks=False
-                ) or not entry.name.casefold().endswith(".db"):
-                    continue
-                state = entry.stat(follow_symlinks=False)
-                if not stat.S_ISREG(state.st_mode):
-                    continue
-                resolved = Path(entry.path).resolve(strict=True)
-                relative = resolved.relative_to(root).as_posix()
-            except (OSError, RuntimeError, ValueError):
-                continue
-            results.append((resolved, relative))
-    return tuple(sorted(results, key=lambda item: item[1]))
+                results.append((resolved, relative))
+    return tuple(sorted(results, key=lambda item: item[1])), None
 
 
 def _ordered(diagnostics):

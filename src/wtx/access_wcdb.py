@@ -20,9 +20,12 @@ WCDB_CIPHER_OBJECT_OFFSET = 0x88
 MAX_ENCODED_CIPHER_BYTES = 1024
 MAX_POINTER_NODES = 4096
 
-_POINTER_NODE = struct.Struct("<QQQ")
 _CIPHER_VALUE = struct.Struct("<QQ")
 _HEX_LITERAL = re.compile(rb"x'([0-9a-fA-F]{64,192})'")
+_NODE_SIZE = 0x30
+_NODE_MARKER_POINTER_OFFSET = 0x10
+_NODE_MARKER_SIZE_OFFSET = 0x18
+_NODE_CONFIG_POINTER_OFFSET = 0x28
 _MIN_USER_POINTER = 0x10000
 _MAX_USER_POINTER = 0x00007FFFFFFFFFFF
 
@@ -71,10 +74,16 @@ class WcdbObjectScanner:
             start = found + 1
 
         first_aligned = (-base) % 8
-        for offset in range(first_aligned, len(data) - _POINTER_NODE.size + 1, 8):
-            marker_pointer, marker_size, config_pointer = _POINTER_NODE.unpack_from(
-                data, offset
-            )
+        for offset in range(first_aligned, len(data) - _NODE_SIZE + 1, 8):
+            marker_pointer = struct.unpack_from(
+                "<Q", data, offset + _NODE_MARKER_POINTER_OFFSET
+            )[0]
+            marker_size = struct.unpack_from(
+                "<Q", data, offset + _NODE_MARKER_SIZE_OFFSET
+            )[0]
+            config_pointer = struct.unpack_from(
+                "<Q", data, offset + _NODE_CONFIG_POINTER_OFFSET
+            )[0]
             if (
                 marker_size == len(WCDB_CONFIG_MARKER)
                 and canonical_user_pointer(marker_pointer)
@@ -83,7 +92,7 @@ class WcdbObjectScanner:
             ):
                 self._nodes.add((marker_pointer, config_pointer))
 
-        keep = min(len(data), _POINTER_NODE.size - 1)
+        keep = min(len(data), max(_NODE_SIZE, len(WCDB_CONFIG_MARKER)) - 1)
         self._clear_tail()
         self._tail.extend(data[-keep:])
         self._next_address = address + len(payload)
@@ -124,17 +133,25 @@ def unpack_cipher_value(payload: bytes) -> Tuple[int, int] | None:
 
 
 def decode_cipher_literals(encoded: bytearray) -> Tuple[bytearray, ...]:
-    """XOR in place and return only syntactically valid even-length literals."""
+    """XOR in place and extract the leading 32-byte key from each literal."""
 
     for index in range(len(encoded)):
         encoded[index] ^= WCDB_CIPHER_XOR_MASK[index % len(WCDB_CIPHER_XOR_MASK)]
     candidates = []
     for match in _HEX_LITERAL.finditer(encoded):
-        raw_hex = match.group(1)
-        if len(raw_hex) % 2:
-            continue
-        try:
-            candidates.append(bytearray.fromhex(raw_hex.decode("ascii")))
-        except ValueError:
-            continue
+        start, _end = match.span(1)
+        candidate = bytearray(32)
+        for index in range(32):
+            high = _hex_nibble(encoded[start + index * 2])
+            low = _hex_nibble(encoded[start + index * 2 + 1])
+            candidate[index] = (high << 4) | low
+        candidates.append(candidate)
     return tuple(candidates)
+
+
+def _hex_nibble(value: int) -> int:
+    if 48 <= value <= 57:
+        return value - 48
+    if 65 <= value <= 70:
+        return value - 55
+    return value - 87

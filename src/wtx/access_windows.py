@@ -4,7 +4,11 @@ import ctypes
 import os
 from ctypes import wintypes
 
-from .access import ALLOWED_PROCESS_ACCESS, ReadableRegion
+from .access import (
+    ALLOWED_PROCESS_ACCESS,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+    ReadableRegion,
+)
 from .access_errors import ERROR_INVALID_PARAMETER, Win32ProcessError
 
 
@@ -42,6 +46,22 @@ class MEMORY_BASIC_INFORMATION(ctypes.Structure):
     ]
 
 
+class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
 def _valid_handle(handle) -> bool:
     return handle not in (None, 0, _INVALID_HANDLE_VALUE)
 
@@ -73,10 +93,20 @@ def _configure(kernel32) -> None:
     kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    memory_info = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+    if memory_info is not None:
+        memory_info.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
+            wintypes.DWORD,
+        ]
+        memory_info.restype = wintypes.BOOL
 
 
 class WindowsReadableRegionSource:
-    def __init__(self, kernel32=None, process_enumerator=None) -> None:
+    def __init__(
+        self, kernel32=None, process_enumerator=None, working_set_reader=None
+    ) -> None:
         if kernel32 is None:
             if os.name != "nt":
                 raise OSError("Windows process memory is unavailable")
@@ -84,6 +114,7 @@ class WindowsReadableRegionSource:
         _configure(kernel32)
         self._kernel32 = kernel32
         self._process_enumerator = process_enumerator
+        self._working_set_reader = working_set_reader
 
     def candidate_pids(self, discovery):
         """Return every peer process for the exact discovered executable."""
@@ -102,9 +133,39 @@ class WindowsReadableRegionSource:
                     peers.append(int(pid))
         except OSError:
             peers = []
-        ordered = [discovery.pid]
-        ordered.extend(sorted(pid for pid in set(peers) if pid != discovery.pid))
-        return tuple(ordered)
+        peers.append(discovery.pid)
+        read_working_set = self._working_set_reader or self._working_set
+
+        def ranking(pid):
+            try:
+                size = max(0, int(read_working_set(pid)))
+            except (OSError, TypeError, ValueError):
+                size = 0
+            return (-size, pid)
+
+        return tuple(sorted(set(peers), key=ranking))
+
+    def _working_set(self, pid):
+        query = getattr(self._kernel32, "K32GetProcessMemoryInfo", None)
+        if query is None:
+            return 0
+        handle = self._kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+        )
+        if not _valid_handle(handle):
+            return 0
+        try:
+            counters = PROCESS_MEMORY_COUNTERS_EX()
+            counters.cb = ctypes.sizeof(counters)
+            if not query(
+                handle,
+                ctypes.byref(counters),
+                ctypes.sizeof(counters),
+            ):
+                return 0
+            return int(counters.WorkingSetSize)
+        finally:
+            self._kernel32.CloseHandle(handle)
 
     def open_process(self, pid: int, access_mask: int):
         if access_mask != ALLOWED_PROCESS_ACCESS:
