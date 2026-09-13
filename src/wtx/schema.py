@@ -7,7 +7,6 @@ from enum import Enum
 from pathlib import Path
 import sqlite3
 from typing import Iterable, Mapping, Tuple
-from urllib.parse import quote
 
 
 class SchemaError(RuntimeError):
@@ -243,8 +242,8 @@ class Wechat411363Adapter:
 
 
 def _database_uri(path: Path) -> str:
-    resolved = path.expanduser().resolve(strict=True).as_posix()
-    return f"file:{quote(resolved, safe='/:')}?mode=ro&immutable=1"
+    # pathlib performs the required URI escaping without a network namespace.
+    return f"{path.expanduser().resolve(strict=True).as_uri()}?mode=ro&immutable=1"
 
 
 def open_readonly_database(path: Path) -> sqlite3.Connection:

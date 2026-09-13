@@ -1,0 +1,16 @@
+WeChat Text Exporter — third-party notices
+
+Runtime dependencies pinned in requirements-build.txt:
+- PyCryptodome 3.23.0 — cryptographic primitives; full license in licenses/pycryptodome-LICENSE.rst.
+- zstandard 0.25.0 — Zstandard bindings; full license in licenses/zstandard-LICENSE.
+
+Build-only dependencies pinned in requirements-build.txt:
+- PyInstaller 6.16.0 and pyinstaller-hooks-contrib 2026.7;
+  PyInstaller bootloader license in licenses/pyinstaller-COPYING.txt.
+- pytest 8.4.2, pytest-cov 7.0.0, coverage 7.10.7
+- setuptools 80.9.0, build 1.3.0, and their pinned transitive dependencies
+
+The complete pinned dependency list is requirements-build.txt. Each dependency
+retains its own copyright and license. Bundled Tk resources include their
+license.terms file. This document is not a substitute for the complete license
+texts. No reference-project source is bundled.

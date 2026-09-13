@@ -11,6 +11,9 @@ htmlcov/
 build/
 dist/
 *.spec
+!WeChatTextExporter.spec
+.venv-build/
+.build-home/
 
 # Local snapshots and exported chat data
 snapshots/
