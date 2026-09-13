@@ -133,7 +133,11 @@ class WizardState:
 
     @property
     def can_retry_snapshot(self) -> bool:
-        return (not self.running and self.snapshot_root is not None
+        return (not self.running and not self.inspecting and self.environment_ok
+                and self.expected_account_id is not None
+                and self.detected_account_root is not None
+                and self.step in (GuiStep.SNAPSHOT, GuiStep.EXPORT)
+                and bool(self.diagnostic_code) and self.snapshot_root is not None
                 and (self.snapshot_root / "snapshot.json").is_file())
 
     @property
@@ -163,6 +167,7 @@ class WizardState:
         self.expected_account_id = None
         self.manual_account_root = None
         self.detected_account_root = None
+        self.snapshot_root = None
         self.account_fingerprint = "待识别"
         if not validate_account_root(path):
             self.diagnostic_code = "DATABASE_STORAGE_NOT_FOUND"
@@ -253,8 +258,7 @@ class WizardState:
         self.exit_ready = False
         self.diagnostic_code = _safe_code(error.code)
         self.diagnostic_codes = tuple(_safe_code(item.code) for item in error.diagnostics)
-        if snapshot_root is not None:
-            self.snapshot_root = Path(snapshot_root)
+        self.snapshot_root = Path(snapshot_root) if snapshot_root is not None else None
         self.status_text = "任务停止：" + self.diagnostic_code
 
     def retry_from_snapshot(self) -> None:
@@ -376,6 +380,11 @@ class WizardController:
                 and not self.state.running and not self.state.inspecting
                 and (self.worker is None or not self.worker.is_alive()))
 
+    @property
+    def can_retry_snapshot(self) -> bool:
+        return (self.state.can_retry_snapshot
+                and (self.worker is None or not self.worker.is_alive()))
+
     def _wait_for_exit(self, cancel: Event) -> None:
         announced = False
         while not cancel.is_set():
@@ -413,6 +422,7 @@ class WizardController:
         self.state.environment_ok = False
         self.state.expected_account_id = None
         self.state.detected_account_root = None
+        self.state.snapshot_root = None
         self.state.account_fingerprint = "待识别"
         self.state.detected_version = "待检测"
         self.state.status_text = "正在检查运行中的微信和当前账号目录"
@@ -462,7 +472,7 @@ class WizardController:
     def retry_from_snapshot(self) -> None:
         if self.worker is not None and self.worker.is_alive():
             raise ValueError("WORKER_RUNNING")
-        if not self.state.can_retry_snapshot:
+        if not self.can_retry_snapshot:
             raise ValueError("SNAPSHOT_NOT_READY")
         self.state.retry_from_snapshot()
         self._launch_request()
@@ -562,7 +572,7 @@ class WizardWindow:
             "back": state.can_back, "next": state.can_next,
             "browse": state.step is GuiStep.ACCOUNT and not state.running,
             "scan": self.controller.can_scan,
-            "start": state.can_start, "retry": state.can_retry_snapshot,
+            "start": state.can_start, "retry": self.controller.can_retry_snapshot,
             "snapshot": state.can_create_snapshot,
             "cancel": state.running and not state.cancelling,
             "folder": state.can_open_results, "html": state.can_open_results,
@@ -616,7 +626,12 @@ class WizardWindow:
         self._render()
 
     def _retry(self) -> None:
-        self.controller.retry_from_snapshot()
+        try:
+            self.controller.retry_from_snapshot()
+        except ValueError as error:
+            code = _safe_code(str(error))
+            self.controller.state.diagnostic_code = code
+            self.controller.state.status_text = "操作诊断：" + code
         self._render()
 
     def _cancel(self) -> None:

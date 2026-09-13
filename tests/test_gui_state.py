@@ -13,7 +13,7 @@ from wtx.discovery import DiscoveryResult
 from wtx.manifest_models import ExportSummary
 from wtx.messages import ShardDiagnostic
 from wtx.pipeline import PipelinePhase
-from wtx.gui import GuiStep, WizardState, WizardController, DEFAULT_ROOT, environment_summary
+from wtx.gui import GuiStep, WizardState, WizardController, WizardWindow, DEFAULT_ROOT, environment_summary
 from wtx.main import main
 
 
@@ -317,3 +317,104 @@ def test_process_probe_failure_ends_wait_and_close(tmp_path: Path) -> None:
     controller.request_close()
     assert controller.ready_to_close
     assert controller.state.diagnostic_code == "PROCESS_CHECK_FAILED"
+
+
+def test_retry_gate_rejects_invalid_reselection_and_inspection(tmp_path: Path) -> None:
+    account = tmp_path / "account"
+    for role in ("contact", "message", "session"):
+        (account / "db_storage" / role).mkdir(parents=True)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "snapshot.json").write_text("{}", encoding="utf-8")
+    state = WizardState()
+    state.next()
+    state.select_account(account)
+    _inspected(state, account)
+    state.next()
+    state.on_error(ExportJobError("PARSE_FAILED"), snapshot_root=snapshot)
+    assert state.can_retry_snapshot
+    state.step = GuiStep.EXPORT
+    assert state.can_retry_snapshot
+    state.step = GuiStep.REPORT
+    assert not state.can_retry_snapshot
+    state.step = GuiStep.SNAPSHOT
+    state.back()
+    assert not state.can_retry_snapshot
+    with pytest.raises(ValueError):
+        state.select_account(tmp_path / "invalid")
+    assert not state.can_retry_snapshot
+    assert state.snapshot_root is None
+    state.step = GuiStep.SNAPSHOT
+    _inspected(state, account)
+    state.inspecting = True
+    assert not state.can_retry_snapshot
+
+
+def test_rescan_discards_previous_account_snapshot(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "snapshot.json").write_text("{}", encoding="utf-8")
+    controller = WizardController(object(), tmp_path, inspector=lambda _: DiscoveryResult(
+        Path("Weixin.exe"), "4.1.13.63", 7, "new-account",
+        tmp_path / "new-account", tmp_path / "new-account" / "db_storage"))
+    controller.state.next()
+    _inspected(controller.state, tmp_path)
+    controller.state.snapshot_root = snapshot
+    controller.scan()
+    assert controller.state.snapshot_root is None
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+
+
+def test_retry_controller_requires_idle_worker_and_valid_failure(tmp_path: Path) -> None:
+    class RetryJob:
+        last_snapshot = None
+        last_delivery = None
+
+        def run(self, request, progress, cancel):
+            raise ExportJobError("PARSE_FAILED")
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "snapshot.json").write_text("{}", encoding="utf-8")
+    controller = WizardController(RetryJob(), tmp_path)
+    controller.state.next()
+    controller.state.next()
+    _inspected(controller.state, tmp_path)
+    controller.state.on_error(ExportJobError("PARSE_FAILED"), snapshot_root=snapshot)
+    assert controller.can_retry_snapshot
+    blocker = Event()
+    controller.worker = Thread(target=lambda: blocker.wait(3))
+    controller.worker.start()
+    try:
+        assert not controller.can_retry_snapshot
+        with pytest.raises(ValueError, match="WORKER_RUNNING"):
+            controller.retry_from_snapshot()
+    finally:
+        blocker.set()
+        controller.worker.join(timeout=3)
+    assert controller.can_retry_snapshot
+    controller.retry_from_snapshot()
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+    assert controller.state.diagnostic_code == "PARSE_FAILED"
+
+
+def test_stale_retry_callback_reports_fixed_code_without_exception(tmp_path: Path) -> None:
+    controller = WizardController(object(), tmp_path)
+    window = object.__new__(WizardWindow)
+    window.controller = controller
+    window._render = lambda: None
+    window._retry()
+    assert controller.state.diagnostic_code == "SNAPSHOT_NOT_READY"
+    assert "SNAPSHOT_NOT_READY" in controller.state.render_text()
+
+    def bad_retry():
+        raise ValueError("private/path/account")
+
+    controller.retry_from_snapshot = bad_retry
+    window._retry()
+    assert controller.state.diagnostic_code == "DIAGNOSTIC_INVALID"
+    assert "private/path/account" not in controller.state.render_text()
