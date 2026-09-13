@@ -279,6 +279,19 @@ class Wechat411363AccessProvider:
                     _clear_secrets(accepted)
                     return interruption
                 diagnostics.extend(candidates.diagnostics())
+                if object_scanner.marker_addresses():
+                    node_bytes, interruption = self._scan_object_nodes(
+                        process,
+                        tuple(scanned_regions),
+                        object_scanner,
+                        cancel,
+                        started,
+                        self._max_scan_bytes - scanned_bytes,
+                    )
+                    scanned_bytes += node_bytes
+                    if interruption is not None:
+                        _clear_secrets(accepted)
+                        return interruption
                 runtime_check = lambda: self._runtime_interruption(
                     process, cancel, started
                 )
@@ -357,6 +370,64 @@ class Wechat411363AccessProvider:
             scanner.clear()
             object_scanner.clear()
             candidates.clear()
+
+    def _scan_object_nodes(
+        self,
+        process,
+        regions,
+        scanner,
+        cancel,
+        started,
+        remaining_bytes,
+    ):
+        consumed = 0
+        scanner.begin_node_scan()
+        try:
+            for region in regions:
+                offset = 0
+                while offset < region.size:
+                    interruption = self._runtime_interruption(
+                        process, cancel, started
+                    )
+                    if interruption is not None:
+                        return consumed, interruption
+                    requested = min(
+                        self._chunk_size,
+                        region.size - offset,
+                        remaining_bytes - consumed,
+                    )
+                    if requested <= 0:
+                        if scanner.config_pointers():
+                            return consumed, None
+                        return consumed, _interrupted(
+                            AccessOutcome.SCAN_LIMIT_REACHED,
+                            "SCAN_BYTE_LIMIT_REACHED",
+                        )
+                    try:
+                        payload = process.read(region.address + offset, requested)
+                    except Win32ProcessError as error:
+                        return consumed, _win32_failure(error)
+                    except ProcessLookupError:
+                        return consumed, _process_disappeared()
+                    except OSError:
+                        break
+                    if not payload:
+                        break
+                    payload = payload[:requested]
+                    scanner.feed_nodes(region.address + offset, payload)
+                    offset += len(payload)
+                    consumed += len(payload)
+                scanner.region_boundary()
+        except Win32ProcessError as error:
+            return consumed, _win32_failure(error)
+        except ProcessLookupError:
+            return consumed, _process_disappeared()
+        except OSError:
+            return consumed, _interrupted(
+                AccessOutcome.PROCESS_QUERY_FAILED,
+                "PROCESS_QUERY_FAILED",
+            )
+        return consumed, None
 
     def _interruption(
         self,

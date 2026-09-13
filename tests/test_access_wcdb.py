@@ -56,11 +56,11 @@ def _encode(value: bytes) -> bytes:
 
 
 def _object_memory(secret: bytes) -> bytes:
-    memory = bytearray(0x600)
-    marker_address = BASE + 0x43
+    memory = bytearray(0x800)
+    marker_address = BASE + 0x300
     node_address = BASE + 0x100
-    config_address = BASE + 0x200
-    data_address = BASE + 0x3A0
+    config_address = BASE + 0x400
+    data_address = BASE + 0x580
     salt = bytes(range(16))
     literal = (
         b"prefix:" + b"x'" + secret.hex().encode("ascii")
@@ -118,10 +118,54 @@ def test_profile_scanner_finds_split_marker_and_aligned_pointer_node():
     scanner = WcdbObjectScanner()
     for offset in range(0, len(payload), 37):
         scanner.feed(BASE + offset, payload[offset : offset + 37])
+    scanner.begin_node_scan()
+    for offset in range(0, len(payload), 41):
+        scanner.feed_nodes(BASE + offset, payload[offset : offset + 41])
 
-    assert scanner.config_pointers() == (BASE + 0x200,)
+    assert scanner.config_pointers() == (BASE + 0x400,)
     scanner.clear()
     assert scanner.config_pointers() == ()
+
+
+def test_second_pass_obeys_byte_budget_and_cancellation(tmp_path):
+    payload = _object_memory(b"b" * 32)
+    process = MemoryProcess(payload)
+    source = MultiProcessSource({101: payload})
+    provider = Wechat411363AccessProvider(source, _verify, chunk_size=41)
+    scanner = WcdbObjectScanner()
+    scanner.feed(BASE, payload)
+    regions = tuple(process.readable_regions())
+
+    consumed, result = provider._scan_object_nodes(
+        process, regions, scanner, Event(), provider._clock(), 0
+    )
+    assert consumed == 0
+    assert result.outcome is AccessOutcome.SCAN_LIMIT_REACHED
+
+    cancel = Event()
+    cancel.set()
+    consumed, result = provider._scan_object_nodes(
+        process, regions, scanner, cancel, provider._clock(), len(payload)
+    )
+    assert consumed == 0
+    assert result.outcome is AccessOutcome.CANCELLED
+
+    process.read = lambda _address, _size: b""
+    consumed, result = provider._scan_object_nodes(
+        process, regions, scanner, Event(), provider._clock(), len(payload)
+    )
+    assert consumed == 0
+    assert result is None
+
+    def unreadable(_address, _size):
+        raise OSError("fixture unreadable region")
+
+    process.read = unreadable
+    consumed, result = provider._scan_object_nodes(
+        process, regions, scanner, Event(), provider._clock(), len(payload)
+    )
+    assert consumed == 0
+    assert result is None
 
 
 def test_profile_mask_and_literal_decoder_are_exact_and_mutable():
@@ -209,10 +253,10 @@ def test_scan_limited_process_does_not_hide_later_process_material(tmp_path):
     expected = b"q" * 32
     database = discovery.db_storage / "messages.db"
     database.write_bytes(_page(expected))
-    source = MultiProcessSource({101: b"n" * 4096, 202: _object_memory(expected)})
+    source = MultiProcessSource({101: b"n" * 8192, 202: _object_memory(expected)})
 
     material = Wechat411363AccessProvider(
-        source, _verify, chunk_size=256, max_scan_bytes=2048
+        source, _verify, chunk_size=256, max_scan_bytes=4096
     ).collect(discovery, Event())
 
     assert material.outcome is AccessOutcome.READY
@@ -236,7 +280,7 @@ def test_decoded_object_candidate_is_zeroized_when_cancellation_wins(
 
     def cancelling_read(address, size):
         payload = original_read(address, size)
-        if address == BASE + 0x3A0:
+        if address == BASE + 0x580:
             cancel.set()
         return payload
 

@@ -19,6 +19,7 @@ WCDB_CIPHER_XOR_MASK = bytes.fromhex(
 WCDB_CIPHER_OBJECT_OFFSET = 0x88
 MAX_ENCODED_CIPHER_BYTES = 1024
 MAX_POINTER_NODES = 4096
+MAX_MARKER_ALLOCATIONS = 256
 
 _CIPHER_VALUE = struct.Struct("<QQ")
 _HEX_LITERAL = re.compile(rb"x'([0-9a-fA-F]{64,192})'")
@@ -47,7 +48,7 @@ def range_is_readable(address: int, size: int, regions: Iterable[object]) -> boo
 
 
 class WcdbObjectScanner:
-    """Find marker allocations and aligned ``(ptr, len, config_ptr)`` nodes."""
+    """Find marker allocations, then locate referencing nodes in a second pass."""
 
     def __init__(self) -> None:
         self._markers = set()
@@ -69,33 +70,66 @@ class WcdbObjectScanner:
             if found < 0:
                 break
             marker_address = base + found
-            if canonical_user_pointer(marker_address):
+            if (
+                canonical_user_pointer(marker_address)
+                and len(self._markers) < MAX_MARKER_ALLOCATIONS
+            ):
                 self._markers.add(marker_address)
             start = found + 1
-
-        first_aligned = (-base) % 8
-        for offset in range(first_aligned, len(data) - _NODE_SIZE + 1, 8):
-            marker_pointer = struct.unpack_from(
-                "<Q", data, offset + _NODE_MARKER_POINTER_OFFSET
-            )[0]
-            marker_size = struct.unpack_from(
-                "<Q", data, offset + _NODE_MARKER_SIZE_OFFSET
-            )[0]
-            config_pointer = struct.unpack_from(
-                "<Q", data, offset + _NODE_CONFIG_POINTER_OFFSET
-            )[0]
-            if (
-                marker_size == len(WCDB_CONFIG_MARKER)
-                and canonical_user_pointer(marker_pointer)
-                and canonical_user_pointer(config_pointer)
-                and len(self._nodes) < MAX_POINTER_NODES
-            ):
-                self._nodes.add((marker_pointer, config_pointer))
-
-        keep = min(len(data), max(_NODE_SIZE, len(WCDB_CONFIG_MARKER)) - 1)
+        keep = min(len(data), len(WCDB_CONFIG_MARKER) - 1)
         self._clear_tail()
         self._tail.extend(data[-keep:])
         self._next_address = address + len(payload)
+
+    def begin_node_scan(self) -> None:
+        self.region_boundary()
+
+    def feed_nodes(self, address: int, payload: bytes) -> None:
+        if not payload or not self._markers:
+            return
+        if self._next_address != address:
+            self.region_boundary()
+        tail_size = len(self._tail)
+        base = address - tail_size
+        data = bytes(self._tail) + bytes(payload)
+        for marker_pointer in self._markers:
+            needle = struct.pack("<Q", marker_pointer)
+            start = 0
+            while len(self._nodes) < MAX_POINTER_NODES:
+                found = data.find(needle, start)
+                if found < 0:
+                    break
+                absolute = base + found
+                node_start = absolute - _NODE_MARKER_POINTER_OFFSET
+                required_end = found + (
+                    _NODE_CONFIG_POINTER_OFFSET - _NODE_MARKER_POINTER_OFFSET + 8
+                )
+                if node_start % 8 == 0 and required_end <= len(data):
+                    marker_size = struct.unpack_from(
+                        "<Q",
+                        data,
+                        found + _NODE_MARKER_SIZE_OFFSET
+                        - _NODE_MARKER_POINTER_OFFSET,
+                    )[0]
+                    config_pointer = struct.unpack_from(
+                        "<Q",
+                        data,
+                        found + _NODE_CONFIG_POINTER_OFFSET
+                        - _NODE_MARKER_POINTER_OFFSET,
+                    )[0]
+                    if (
+                        marker_size == len(WCDB_CONFIG_MARKER)
+                        and canonical_user_pointer(config_pointer)
+                    ):
+                        self._nodes.add((marker_pointer, config_pointer))
+                start = found + 1
+        keep = min(len(data), _NODE_SIZE - 1)
+        self._clear_tail()
+        self._tail.extend(data[-keep:])
+        self._next_address = address + len(payload)
+
+    def marker_addresses(self) -> Tuple[int, ...]:
+        return tuple(sorted(self._markers))
 
     def config_pointers(self) -> Tuple[int, ...]:
         return tuple(

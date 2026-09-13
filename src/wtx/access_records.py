@@ -18,8 +18,7 @@ _MAX_CANDIDATE_BYTES = 4096
 
 
 def zeroize(value: bytearray) -> None:
-    for index in range(len(value)):
-        value[index] = 0
+    value[:] = b"\x00" * len(value)
 
 
 class CipherRecordScanner:
@@ -68,8 +67,7 @@ class CipherRecordScanner:
         self._buffer.clear()
 
     def _discard(self, count: int) -> None:
-        for index in range(count):
-            self._buffer[index] = 0
+        self._buffer[:count] = b"\x00" * count
         del self._buffer[:count]
 
 
