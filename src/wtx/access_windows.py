@@ -76,13 +76,35 @@ def _configure(kernel32) -> None:
 
 
 class WindowsReadableRegionSource:
-    def __init__(self, kernel32=None) -> None:
+    def __init__(self, kernel32=None, process_enumerator=None) -> None:
         if kernel32 is None:
             if os.name != "nt":
                 raise OSError("Windows process memory is unavailable")
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         _configure(kernel32)
         self._kernel32 = kernel32
+        self._process_enumerator = process_enumerator
+
+    def candidate_pids(self, discovery):
+        """Return every peer process for the exact discovered executable."""
+
+        from .discovery_windows import _enumerate_windows_processes
+
+        expected = os.path.normcase(os.path.abspath(str(discovery.executable)))
+        peers = []
+        try:
+            enumerate_processes = (
+                self._process_enumerator or _enumerate_windows_processes
+            )
+            for pid, executable in enumerate_processes():
+                observed = os.path.normcase(os.path.abspath(str(executable)))
+                if observed == expected and pid > 0:
+                    peers.append(int(pid))
+        except OSError:
+            peers = []
+        ordered = [discovery.pid]
+        ordered.extend(sorted(pid for pid in set(peers) if pid != discovery.pid))
+        return tuple(ordered)
 
     def open_process(self, pid: int, access_mask: int):
         if access_mask != ALLOWED_PROCESS_ACCESS:

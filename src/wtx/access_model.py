@@ -20,6 +20,7 @@ class AccessOutcome(str, Enum):
     PROCESS_INVALID = "process_invalid"
     PROCESS_QUERY_FAILED = "process_query_failed"
     SCAN_LIMIT_REACHED = "scan_limit_reached"
+    MATERIAL_NOT_FOUND = "material_not_found"
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,10 @@ class AccessMaterial:
         outcome: AccessOutcome = AccessOutcome.READY,
         fingerprint: str = "",
     ) -> None:
+        if outcome is AccessOutcome.READY and not by_relative_path:
+            outcome = AccessOutcome.MATERIAL_NOT_FOUND
+            if not any(item.code == "MATERIAL_NOT_FOUND" for item in diagnostics):
+                diagnostics = (AccessDiagnostic("MATERIAL_NOT_FOUND"),) + diagnostics
         self.by_relative_path = dict(sorted(by_relative_path.items()))
         self.adapter_version = adapter_version
         self.diagnostics = tuple(diagnostics)

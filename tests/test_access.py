@@ -678,7 +678,7 @@ def test_process_is_opened_with_query_and_read_rights_only(tmp_path):
     source = SyntheticReadableRegionSource(())
     material = _provider(source).collect(_discovery(tmp_path), Event())
 
-    assert material.outcome is AccessOutcome.READY
+    assert material.outcome is AccessOutcome.MATERIAL_NOT_FOUND
     assert source.open_calls == [(41363, ALLOWED_PROCESS_ACCESS)]
     assert ALLOWED_PROCESS_ACCESS & (
         PROCESS_TERMINATE | PROCESS_VM_OPERATION | PROCESS_VM_WRITE
@@ -915,5 +915,6 @@ def test_outside_missing_and_non_32_byte_records_are_never_verified(tmp_path):
     assert [item.code for item in material.diagnostics] == [
         "DATABASE_NOT_FOUND",
         "INVALID_CANDIDATE_LENGTH",
+        "MATERIAL_NOT_FOUND",
         "PATH_OUTSIDE_ACCOUNT",
     ]
