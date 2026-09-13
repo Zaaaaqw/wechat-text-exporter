@@ -1,5 +1,13 @@
 WeChat Text Exporter — third-party notices
 
+Bundled interpreter and native runtime verified for this build:
+- CPython 3.9.0, python39.dll — local CPython distribution LICENSE.txt,
+  copied in full to licenses/python-3.9.0-LICENSE.txt.
+- OpenSSL 1.1.1g, libcrypto-1_1.dll and libssl-1_1.dll — exact local CPython
+  DLLs checked by SHA-256 against the base installation. The same bundled
+  CPython LICENSE.txt includes the full OpenSSL License and original SSLeay
+  License texts. The build stops for a different version or missing text.
+
 Runtime dependencies pinned in requirements-build.txt:
 - PyCryptodome 3.23.0 — cryptographic primitives; full license in licenses/pycryptodome-LICENSE.rst.
 - zstandard 0.25.0 — Zstandard bindings; full license in licenses/zstandard-LICENSE.

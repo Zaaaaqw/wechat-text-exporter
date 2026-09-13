@@ -9,6 +9,7 @@ $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 Set-Location -LiteralPath $project
 $venv = Join-Path $project ".venv-build"
 $venvPython = Join-Path $venv "Scripts\python.exe"
+. (Join-Path $PSScriptRoot "drive_policy.ps1")
 
 function Assert-NativeSuccess([string]$Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step failed with exit code $LASTEXITCODE" }
@@ -47,30 +48,10 @@ function Assert-ReleaseHashes([string]$Directory) {
     }
 }
 
-function Assert-DestinationDrive([string]$Destination) {
-    $expected = "D:\WeChatTextExporter"
-    $full = [System.IO.Path]::GetFullPath($Destination).TrimEnd('\')
-    if ($full -ine $expected) { throw "installation destination must be D:\WeChatTextExporter" }
-    if ([System.IO.Path]::GetPathRoot($full) -ine "D:\") { throw "destination drive is not D:" }
-    $driveRoot = (Resolve-Path -LiteralPath "D:\").Path
-    if ([System.IO.Path]::GetPathRoot($driveRoot) -ine "D:\") { throw "resolved drive is not D:" }
-    $driveItem = Get-Item -LiteralPath $driveRoot -Force
-    if (($driveItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "D: root is a reparse point"
-    }
-    if (Test-Path -LiteralPath $full) {
-        $item = Get-Item -LiteralPath $full -Force
-        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "existing installation is a reparse point"
-        }
-        if (-not $item.PSIsContainer) { throw "existing destination is not a directory" }
-    }
-    return $full
-}
-
 function Install-Release([string]$Release) {
     # All names are direct children of D: so directory moves stay on one volume.
-    $target = Assert-DestinationDrive "D:\WeChatTextExporter"
+    $target = "D:\WeChatTextExporter"
+    $volume = Assert-InstallPath $target
     $suffix = [guid]::NewGuid().ToString("N")
     $stage = "D:\WeChatTextExporter.stage-$suffix"
     $backup = "D:\WeChatTextExporter.backup-$suffix"
@@ -78,23 +59,34 @@ function Install-Release([string]$Release) {
     $oldMoved = $false
     $newMoved = $false
     try {
+        $null = Assert-InstallPath $stage $volume
+        $null = Assert-InstallPath $backup $volume
+        $null = Assert-InstallPath $failed $volume
         Copy-Item -LiteralPath $Release -Destination $stage -Recurse -ErrorAction Stop
+        $null = Assert-InstallPath $stage $volume
         Assert-ReleaseHashes $stage
         # Recheck immediately before renaming; never follow an existing junction.
-        $target = Assert-DestinationDrive $target
+        $null = Assert-InstallPath $target $volume
         if (Test-Path -LiteralPath $target) {
             Move-Item -LiteralPath $target -Destination $backup -ErrorAction Stop
             $oldMoved = $true
+            $null = Assert-InstallPath $backup $volume
         }
+        $null = Assert-InstallPath $stage $volume
         Move-Item -LiteralPath $stage -Destination $target -ErrorAction Stop
         $newMoved = $true
+        $null = Assert-InstallPath $target $volume
         Assert-ReleaseHashes $target
     } catch {
         if ($newMoved -and (Test-Path -LiteralPath $target)) {
+            $null = Assert-InstallPath $target $volume
             Move-Item -LiteralPath $target -Destination $failed -ErrorAction Stop
+            $null = Assert-InstallPath $failed $volume
         }
         if ($oldMoved -and -not (Test-Path -LiteralPath $target)) {
+            $null = Assert-InstallPath $backup $volume
             Move-Item -LiteralPath $backup -Destination $target -ErrorAction Stop
+            $null = Assert-InstallPath $target $volume
         }
         throw
     }
@@ -152,6 +144,41 @@ foreach ($name in $licenseFiles.Keys) {
     Copy-Item -LiteralPath (Join-Path $sitePackages $licenseFiles[$name]) `
               -Destination (Join-Path $licenseDirectory $name) -ErrorAction Stop
 }
+# This audited release uses the local CPython 3.9.0 distribution. Its bundled
+# LICENSE.txt includes both OpenSSL 1.1.1g license texts. Refuse an unreviewed
+# interpreter or DLL rather than silently ship incorrect notices.
+$pythonBase = (& $venvPython -c "import sys; print(sys.base_prefix)")
+Assert-NativeSuccess "identify Python base"
+$pythonLicense = Join-Path $pythonBase "LICENSE.txt"
+if (-not (Test-Path -LiteralPath $pythonLicense -PathType Leaf)) {
+    throw "Python runtime license is missing"
+}
+$licenseText = Get-Content -LiteralPath $pythonLicense -Raw -Encoding UTF8
+if ($licenseText -notmatch 'OpenSSL License' -or
+    $licenseText -notmatch 'Original SSLeay License') {
+    throw "Python license lacks the bundled OpenSSL 1.1 texts"
+}
+$runtimeBinaries = @{
+    "python39.dll" = @("python39.dll", "3.9.0")
+    "libcrypto-1_1.dll" = @("DLLs\libcrypto-1_1.dll", "1.1.1g")
+    "libssl-1_1.dll" = @("DLLs\libssl-1_1.dll", "1.1.1g")
+}
+foreach ($name in $runtimeBinaries.Keys) {
+    $source = Join-Path $pythonBase $runtimeBinaries[$name][0]
+    $packed = Join-Path $release "_internal\$name"
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $packed -PathType Leaf)) {
+        throw "runtime binary missing: $name"
+    }
+    $version = (Get-Item -LiteralPath $packed).VersionInfo.FileVersion
+    if ($version -cne $runtimeBinaries[$name][1] -or
+        (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne
+        (Get-FileHash -LiteralPath $packed -Algorithm SHA256).Hash) {
+        throw "unreviewed runtime binary: $name"
+    }
+}
+Copy-Item -LiteralPath $pythonLicense -Destination `
+          (Join-Path $licenseDirectory "python-3.9.0-LICENSE.txt") -ErrorAction Stop
 Write-ReleaseHashes $release
 Assert-ReleaseHashes $release
 Write-Output "BUILT: $release"

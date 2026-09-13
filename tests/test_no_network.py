@@ -31,6 +31,12 @@ def test_checker_rejects_forbidden_import_forms(tmp_path: Path) -> None:
         "from urllib.parse import quote\n",
         "__import__('webbrowser')\n",
         "importlib.import_module('aiohttp')\n",
+        "from importlib import import_module as load\nload('socket')\n",
+        "import importlib as il\nil.import_module('requests')\n",
+        "import importlib\ngetattr(importlib, 'import_module')('http.client')\n",
+        "import importlib as il\nname = 'smtplib'\ngetattr(il, 'import_module')(name)\n",
+        "import importlib as il\nload = il.import_module\nload('ftplib')\n",
+        "from builtins import __import__ as load\nload('socket')\n",
     ):
         (tmp_path / "module.py").write_text(source, encoding="utf-8")
         assert _check(tmp_path).returncode != 0, source

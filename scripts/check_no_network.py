@@ -46,12 +46,71 @@ def _module_root(value: str) -> str:
     return value.split(".", 1)[0]
 
 
+def _is_import_function(
+    function: ast.AST,
+    module_aliases: set[str],
+    function_aliases: set[str],
+    builtin_aliases: set[str],
+) -> bool:
+    if isinstance(function, ast.Name):
+        return function.id in function_aliases
+    if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name):
+        return (
+            function.attr == "import_module" and function.value.id in module_aliases
+            or function.attr == "__import__" and function.value.id in builtin_aliases
+        )
+    if isinstance(function, ast.Call) and isinstance(function.func, ast.Name):
+        if function.func.id != "getattr" or len(function.args) < 2:
+            return False
+        owner, attr = function.args[:2]
+        return (
+            isinstance(owner, ast.Name)
+            and isinstance(attr, ast.Constant)
+            and (
+                attr.value == "import_module" and owner.id in module_aliases
+                or attr.value == "__import__" and owner.id in builtin_aliases
+            )
+        )
+    return False
+
+
 def check_source(path: Path) -> list[str]:
     try:
         tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
     except (OSError, UnicodeError, SyntaxError) as error:
         return [f"{path}: parse failed: {type(error).__name__}"]
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    module_aliases = {"importlib"}
+    builtin_aliases = {"builtins"}
+    function_aliases = {"__import__"}
+    literal_names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib":
+                    module_aliases.add(alias.asname or alias.name)
+                elif alias.name == "builtins":
+                    builtin_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "importlib":
+                function_aliases.update(
+                    alias.asname or alias.name for alias in node.names
+                    if alias.name == "import_module"
+                )
+            elif node.module == "builtins":
+                function_aliases.update(
+                    alias.asname or alias.name for alias in node.names
+                    if alias.name == "__import__"
+                )
+        elif isinstance(node, ast.Assign):
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        literal_names[target.id] = node.value.value
+            elif _is_import_function(node.value, module_aliases, function_aliases, builtin_aliases):
+                function_aliases.update(
+                    target.id for target in node.targets if isinstance(target, ast.Name)
+                )
     errors: list[str] = []
     for node in ast.walk(tree):
         names: list[str] = []
@@ -59,13 +118,14 @@ def check_source(path: Path) -> list[str]:
             names = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             names = [node.module or ""] if node.level == 0 else []
-        elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
-            first = node.args[0].value
-            if isinstance(first, str) and (
-                isinstance(node.func, ast.Name) and node.func.id == "__import__"
-                or isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"
-            ):
-                names = [first]
+        elif isinstance(node, ast.Call) and node.args and _is_import_function(
+            node.func, module_aliases, function_aliases, builtin_aliases
+        ):
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                names = [first.value]
+            elif isinstance(first, ast.Name) and first.id in literal_names:
+                names = [literal_names[first.id]]
         if any(_module_root(name) in FORBIDDEN for name in names):
             errors.append(f"{path}:{node.lineno}: forbidden network import")
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and URL.search(node.value):

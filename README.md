@@ -13,7 +13,7 @@
 
 ## 从源码运行与自检
 
-在 PowerShell 中进入项目目录，使用 Python 3.9 或更高版本：
+在 PowerShell 中进入项目目录。源码要求 Python 3.9 或更高版本；当前发行构建已审查的解释器为 **CPython 3.9.0**，其他版本须重新审查随包原生库和许可文本：
 
 ```powershell
 python -m venv .venv
