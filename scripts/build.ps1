@@ -18,8 +18,9 @@ function Assert-NativeSuccess([string]$Step) {
 function Get-ReleaseEntries([string]$Directory) {
     $prefix = $Directory.TrimEnd('\') + '\'
     $sumFile = Join-Path $Directory "SHA256SUMS.txt"
+    $canonicalSumFile = Join-Path $Directory "checksums.sha256"
     @(Get-ChildItem -LiteralPath $Directory -File -Recurse | Where-Object {
-        $_.FullName -ine $sumFile
+        $_.FullName -ine $sumFile -and $_.FullName -ine $canonicalSumFile
     } | ForEach-Object {
         [pscustomobject]@{
             Path = $_.FullName.Substring($prefix.Length).Replace('\', '/')
@@ -28,23 +29,35 @@ function Get-ReleaseEntries([string]$Directory) {
     } | Sort-Object Path)
 }
 
-function Write-ReleaseHashes([string]$Directory) {
-    $entries = @(Get-ReleaseEntries $Directory)
-    if ($entries.Count -eq 0) { throw "empty release" }
-    $lines = @($entries | ForEach-Object { "$($_.Hash)  $($_.Path)" })
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllLines((Join-Path $Directory "SHA256SUMS.txt"), [string[]]$lines, $encoding)
-}
-
 function Assert-ReleaseHashes([string]$Directory) {
-    $sumFile = Join-Path $Directory "SHA256SUMS.txt"
-    if (-not (Test-Path -LiteralPath $sumFile -PathType Leaf)) { throw "missing checksums" }
+    $sumFile = Join-Path $Directory "checksums.sha256"
+    $aliasFile = Join-Path $Directory "SHA256SUMS.txt"
+    if (-not (Test-Path -LiteralPath $sumFile -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $aliasFile -PathType Leaf)) {
+        throw "missing checksums"
+    }
     $expected = @(Get-Content -LiteralPath $sumFile -Encoding UTF8)
+    $alias = @(Get-Content -LiteralPath $aliasFile -Encoding UTF8)
+    if (($expected -join "`n") -cne ($alias -join "`n")) {
+        throw "checksum alias mismatch"
+    }
     $actual = @(Get-ReleaseEntries $Directory)
     if ($expected.Count -ne $actual.Count) { throw "release file inventory mismatch" }
-    for ($i = 0; $i -lt $actual.Count; $i++) {
-        $line = "$($actual[$i].Hash)  $($actual[$i].Path)"
-        if ($expected[$i] -cne $line) { throw "release hash mismatch" }
+    $expectedHashes = [System.Collections.Generic.Dictionary[string,string]]::new(
+        [System.StringComparer]::Ordinal
+    )
+    foreach ($line in $expected) {
+        if ($line -cnotmatch '^([0-9A-F]{64})  (.+)$' -or
+            $expectedHashes.ContainsKey($Matches[2])) {
+            throw "invalid checksum inventory"
+        }
+        $expectedHashes.Add($Matches[2], $Matches[1])
+    }
+    foreach ($entry in $actual) {
+        if (-not $expectedHashes.ContainsKey($entry.Path) -or
+            $expectedHashes[$entry.Path] -cne $entry.Hash) {
+            throw "release hash mismatch"
+        }
     }
 }
 
@@ -98,12 +111,25 @@ if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
     & $Python -m venv $venv
     Assert-NativeSuccess "create .venv-build"
 }
+$evidenceDirectory = Join-Path $project ".build-evidence"
+New-Item -ItemType Directory -Path $evidenceDirectory -Force | Out-Null
+$junitPath = Join-Path $evidenceDirectory "junit.xml"
+$coveragePath = Join-Path $evidenceDirectory "coverage.xml"
 & $venvPython -m pip install --requirement (Join-Path $project "requirements-build.txt")
 Assert-NativeSuccess "install locked build requirements"
-& $venvPython -m pytest -q --cov=wtx --cov-report=term-missing --cov-fail-under=85
+& $venvPython -m pytest -q --junitxml=$junitPath --cov=wtx `
+    --cov-report=term-missing --cov-report=xml:$coveragePath --cov-fail-under=85
 Assert-NativeSuccess "full test suite"
 & $venvPython (Join-Path $project "scripts\check_no_network.py") (Join-Path $project "src\wtx")
 Assert-NativeSuccess "offline source check"
+$priorPythonPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = Join-Path $project "src"
+    & $venvPython -m wtx.main --demo-fixture
+    Assert-NativeSuccess "fixture smoke"
+} finally {
+    $env:PYTHONPATH = $priorPythonPath
+}
 $buildHome = Join-Path $project ".build-home"
 $priorHome = @{}
 foreach ($name in @("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA")) {
@@ -183,7 +209,10 @@ foreach ($name in $runtimeBinaries.Keys) {
 }
 Copy-Item -LiteralPath $pythonLicense -Destination `
           (Join-Path $licenseDirectory "python-3.9.0-LICENSE.txt") -ErrorAction Stop
-Write-ReleaseHashes $release
+& $venvPython (Join-Path $project "scripts\release_evidence.py") `
+    --release $release --junit $junitPath --coverage $coveragePath `
+    --application-version "4.1.13.63" --coverage-threshold 85
+Assert-NativeSuccess "write release evidence"
 Assert-ReleaseHashes $release
 Write-Output "BUILT: $release"
 if (-not $SkipInstall) { Install-Release $release }

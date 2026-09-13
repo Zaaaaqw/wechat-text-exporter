@@ -78,4 +78,5 @@ def test_notice_dependency_list_is_packaged_before_checksums() -> None:
     assert (ROOT / "requirements-build.txt").is_file()
     copy = 'Copy-Item -LiteralPath (Join-Path $project "requirements-build.txt") -Destination $release'
     assert copy in script
-    assert script.index(copy) < script.index("Write-ReleaseHashes $release")
+    assert script.index(copy) < script.index("release_evidence.py")
+    assert script.index("release_evidence.py") < script.index("Assert-ReleaseHashes $release")
