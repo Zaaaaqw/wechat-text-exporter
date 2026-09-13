@@ -132,6 +132,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $release "WeChatTextExporter.exe") -
 }
 Copy-Item -LiteralPath (Join-Path $project "README.md") -Destination $release -ErrorAction Stop
 Copy-Item -LiteralPath (Join-Path $project "THIRD_PARTY_NOTICES.txt") -Destination $release -ErrorAction Stop
+Copy-Item -LiteralPath (Join-Path $project "requirements-build.txt") -Destination $release -ErrorAction Stop
+$sourceRequirements = (Get-FileHash -LiteralPath (Join-Path $project "requirements-build.txt") -Algorithm SHA256).Hash
+$packedRequirements = (Get-FileHash -LiteralPath (Join-Path $release "requirements-build.txt") -Algorithm SHA256).Hash
+if ($sourceRequirements -cne $packedRequirements) { throw "packaged dependency list mismatch" }
 $sitePackages = Join-Path $venv "Lib\site-packages"
 $licenseDirectory = Join-Path $release "licenses"
 New-Item -ItemType Directory -Path $licenseDirectory -Force | Out-Null

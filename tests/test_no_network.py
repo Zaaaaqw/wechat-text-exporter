@@ -69,3 +69,13 @@ def test_build_contract_has_atomic_install_and_hash_verification() -> None:
     assert "console=False" in spec
     assert "app.manifest" in spec
     assert 'scripts" / "entrypoint.py' in spec
+
+
+def test_notice_dependency_list_is_packaged_before_checksums() -> None:
+    notice = (ROOT / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    script = (ROOT / "scripts" / "build.ps1").read_text(encoding="utf-8")
+    assert "requirements-build.txt" in notice
+    assert (ROOT / "requirements-build.txt").is_file()
+    copy = 'Copy-Item -LiteralPath (Join-Path $project "requirements-build.txt") -Destination $release'
+    assert copy in script
+    assert script.index(copy) < script.index("Write-ReleaseHashes $release")
