@@ -20,7 +20,11 @@ from wtx.discovery import DiscoveryResult
 from wtx.manifest import verify_delivery
 from wtx.manifest_models import ManifestError
 from wtx.privacy import SecretBytes
-from wtx.schema import DatabaseRole, TableAdapter, Wechat411363Adapter, Wechat411363MessageAdapter
+from wtx.schema import (
+    DatabaseRole, TableAdapter, Wechat411363Adapter,
+    Wechat411363MessageAdapter, Wechat411365Adapter,
+    Wechat411365MessageAdapter,
+)
 from wtx.snapshot import SnapshotService
 from wtx.sqlcipher import Wechat411363Adapter as CipherAdapter
 from wtx.export_job import ExportJob, ExportJobError, ExportRequest, ProgressStatus
@@ -184,6 +188,30 @@ def test_synthetic_complete_export_and_source_unchanged(tmp_path: Path) -> None:
     }
     assert verify_delivery(delivery / "manifest.json", snapshot_root=request.snapshot_root).ok
     assert json.loads((delivery / "messages.json").read_text("utf-8"))["messages"][1]["sender_name"] == "群内小鲍"
+
+
+def test_411365_requires_matching_schema_version_and_separate_profile(tmp_path: Path) -> None:
+    job, request, provider, _, discovery = _fixture(tmp_path)
+    updated = replace(discovery, version="4.1.13.65")
+    job._discover = lambda _request: updated
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "UNSUPPORTED_VERSION"
+    assert provider.materials == []
+
+    fixture = _adapter()
+    assert fixture.message is not None
+    job._schema_adapter = Wechat411365Adapter(
+        fixture.tables,
+        message=Wechat411365MessageAdapter(
+            fixture.message.content_rules,
+            fixture.message.direction_rules,
+            fixture.message.local_account_id,
+        ),
+    )
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.application_version == "4.1.13.65"
+    assert job.last_delivery is not None
 
 
 @pytest.mark.parametrize("destination", ("working_root", "snapshot_root", "export_root"))

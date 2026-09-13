@@ -98,6 +98,13 @@ class Wechat411363Adapter:
     )
 
 
+class Wechat411365Adapter:
+    """4.1.13.65 page profile, separately authenticated on 31 live databases."""
+
+    version = "4.1.13.65"
+    parameters = Wechat411363Adapter.parameters
+
+
 class DecodeError(RuntimeError):
     """Stable, secret-free classification of a decode failure."""
 

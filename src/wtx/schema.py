@@ -241,6 +241,20 @@ class Wechat411363Adapter:
         )
 
 
+@dataclass(frozen=True)
+class Wechat411365MessageAdapter(Wechat411363MessageAdapter):
+    """Separate 4.1.13.65 message profile, unverified until live row checks."""
+
+    version: str = field(default="4.1.13.65", init=False)
+
+
+@dataclass(frozen=True)
+class Wechat411365Adapter(Wechat411363Adapter):
+    """Separate 4.1.13.65 schema profile, initially fail-closed."""
+
+    version: str = field(default="4.1.13.65", init=False)
+
+
 def _database_uri(path: Path) -> str:
     # pathlib performs the required URI escaping without a network namespace.
     return f"{path.expanduser().resolve(strict=True).as_uri()}?mode=ro&immutable=1"

@@ -159,7 +159,7 @@ class ExportJob:
             self._require_profile()
             self._check_cancel(cancel)
             discovery = self._discover(request)
-            if discovery.version != "4.1.13.63" or not discovery.account_id:
+            if discovery.version != self._schema_adapter.version or not discovery.account_id:
                 raise ExportJobError("UNSUPPORTED_VERSION")
             account_root = discovery.account_root.resolve()
             try:
@@ -350,7 +350,7 @@ class ExportJob:
         if not self.synthetic_fixture:
             report = self._validation_report or (
                 Path(__file__).resolve().parents[2]
-                / "docs" / "validation" / "4.1.13.63-acceptance.md"
+                / "docs" / "validation" / (adapter.version + "-acceptance.md")
             )
             try:
                 evidence = report.read_text("utf-8")
