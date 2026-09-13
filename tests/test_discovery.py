@@ -74,6 +74,35 @@ def test_accepts_supported_weixin_and_returns_immutable_discovery_result(tmp_pat
         result.pid = 1
 
 
+def test_accepts_separately_supported_411365_process(tmp_path):
+    account = make_account(tmp_path)
+    process = ProcessInfo(41365, Path("Weixin.exe"), "4.1.13.65", account.name)
+
+    result = discover_current_account(
+        FakeProcessSource(process), FakePathSource(account), FakePathSource(),
+        default_roots=(),
+    )
+
+    assert result.version == "4.1.13.65"
+    assert result.pid == 41365
+    assert result.account_root == account.resolve()
+
+
+def test_windows_process_source_resolves_account_hint_for_411365():
+    executable = Path(r"C:\Tencent\Weixin.exe")
+    calls = []
+    source = WindowsProcessSource(
+        process_enumerator=lambda: ((65, executable),),
+        version_reader=lambda _path: "4.1.13.65",
+        account_hint_resolver=lambda pid, path: calls.append((pid, path)) or "wxid_current",
+    )
+
+    assert source.running_wechat() == (
+        ProcessInfo(65, executable, "4.1.13.65", "wxid_current"),
+    )
+    assert calls == [(65, executable)]
+
+
 def test_rejects_unsupported_version_before_any_content_source_is_scanned():
     configs = FakePathSource()
     registry = FakePathSource()

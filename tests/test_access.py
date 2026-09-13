@@ -193,6 +193,42 @@ def test_only_the_supported_version_selects_the_411363_provider():
         assert raised.value.code == "UNSUPPORTED_ACCESS_VERSION"
 
 
+def test_411365_selects_distinct_access_profile_and_preserves_version_gate(tmp_path):
+    from wtx.access import Wechat411365AccessProvider
+
+    selected = provider_for(
+        "4.1.13.65",
+        region_source=SyntheticReadableRegionSource(()),
+        page_verifier=_verify,
+    )
+    assert isinstance(selected, Wechat411365AccessProvider)
+    assert selected.version == "4.1.13.65"
+    assert selected.adapter_version == "wechat-4.1.13.65-v1"
+    with pytest.raises(UnsupportedVersionError):
+        selected.collect(_discovery(tmp_path), Event())
+
+
+def test_411365_material_is_labeled_with_its_own_access_profile(tmp_path):
+    from dataclasses import replace
+
+    discovery = replace(_discovery(tmp_path), version="4.1.13.65")
+    database = discovery.db_storage / "message" / "MSG0.db"
+    secret = bytes(range(32))
+    database.write_bytes(_page(secret, b"version-65"))
+    source = SyntheticReadableRegionSource((_record(database, secret),))
+    provider = provider_for(
+        discovery.version, region_source=source, page_verifier=_verify,
+    )
+
+    material = provider.collect(discovery, Event())
+    try:
+        assert material.outcome is AccessOutcome.READY
+        assert material.adapter_version == "wechat-4.1.13.65-v1"
+        assert tuple(material.by_relative_path) == ("db_storage/message/MSG0.db",)
+    finally:
+        material.clear()
+
+
 def test_verified_entries_use_canonical_relative_database_paths(tmp_path):
     discovery = _discovery(tmp_path)
     database_secrets = {

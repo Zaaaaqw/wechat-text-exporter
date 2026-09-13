@@ -17,6 +17,7 @@ from .discovery_sources import (
 
 
 SUPPORTED_WECHAT_VERSION = "4.1.13.63"
+SUPPORTED_WECHAT_VERSIONS = frozenset((SUPPORTED_WECHAT_VERSION, "4.1.13.65"))
 
 _ACCOUNT_HINT_OPTION = re.compile(
     r"(?:^|\s)(?:--?|/)(?:account(?:[-_]id)?|wxid|user[-_]id)"
@@ -197,7 +198,7 @@ class WindowsProcessSource:
             except OSError:
                 continue
             account_id = None
-            if version == SUPPORTED_WECHAT_VERSION:
+            if version in SUPPORTED_WECHAT_VERSIONS:
                 try:
                     account_id = self._resolve_account_hint(pid, path)
                 except (OSError, subprocess.SubprocessError):

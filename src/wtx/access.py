@@ -9,6 +9,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from .access_model import (
     ACCESS_ADAPTER_VERSION,
+    ACCESS_ADAPTER_VERSION_411365,
     AccessDiagnostic,
     AccessMaterial,
     AccessMaterialProvider,
@@ -37,6 +38,7 @@ from .privacy import SecretBytes
 
 
 SUPPORTED_ACCESS_VERSION = "4.1.13.63"
+SUPPORTED_ACCESS_VERSIONS = frozenset((SUPPORTED_ACCESS_VERSION, "4.1.13.65"))
 PROCESS_TERMINATE = 0x0001
 PROCESS_VM_OPERATION = 0x0008
 PROCESS_VM_READ = 0x0010
@@ -69,14 +71,19 @@ def provider_for(
     region_source: Optional[ReadableRegionSource] = None,
     page_verifier: Optional[PageVerifier] = None,
 ) -> AccessMaterialProvider:
-    """Select the one provider whose memory layout is explicitly supported."""
-    if version != SUPPORTED_ACCESS_VERSION:
+    """Select a version-specific, explicitly verified WCDB layout profile."""
+    if version not in SUPPORTED_ACCESS_VERSIONS:
         raise UnsupportedVersionError(version)
     if region_source is None:
         from .access_windows import WindowsReadableRegionSource
 
         region_source = WindowsReadableRegionSource()
-    return Wechat411363AccessProvider(
+    provider_class = (
+        Wechat411363AccessProvider
+        if version == SUPPORTED_ACCESS_VERSION
+        else Wechat411365AccessProvider
+    )
+    return provider_class(
         region_source,
         page_verifier or _sqlcipher_first_page_verifier,
     )
@@ -537,6 +544,18 @@ class Wechat411363AccessProvider:
                     if candidate is not None:
                         _zeroize(candidate)
         return self._runtime_interruption(process, cancel, started)
+
+
+class Wechat411365AccessProvider(Wechat411363AccessProvider):
+    """4.1.13.65 profile: same read-only WCDB layout, separately page-verified."""
+
+    version = "4.1.13.65"
+    adapter_version = ACCESS_ADAPTER_VERSION_411365
+
+    def collect(self, discovery: DiscoveryResult, cancel: Event) -> AccessMaterial:
+        material = super().collect(discovery, cancel)
+        material.adapter_version = self.adapter_version
+        return material
 
 
 def _material_fingerprint(fingerprints: Dict[str, bytes]) -> str:

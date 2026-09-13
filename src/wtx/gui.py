@@ -22,6 +22,7 @@ from .discovery import DiscoveryError, DiscoveryResult, discover_current_account
 from .discovery_sources import CurrentUserConfigSource, CurrentUserRegistrySource
 from .discovery_sources import validate_account_root
 from .discovery_windows import WindowsProcessSource
+from .discovery_windows import SUPPORTED_WECHAT_VERSIONS
 from .export_job import ExportJob, ExportJobError, ExportRequest, ProgressEvent
 from .manifest_models import ExportSummary
 from .pipeline import PipelinePhase
@@ -30,6 +31,7 @@ from .snapshot import SnapshotError, _default_process_names
 
 DEFAULT_ROOT = Path(r"D:\WeChatTextExporter")
 TARGET_VERSION = "4.1.13.63"
+TARGET_VERSIONS = tuple(sorted(SUPPORTED_WECHAT_VERSIONS))
 POLL_MS = 100
 _PROCESS_NAMES = frozenset(("weixin.exe", "wechat.exe"))
 _PUBLIC_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
@@ -186,7 +188,7 @@ class WizardState:
         ).hexdigest()[:10]
         matching_path = (self.manual_account_root is None or
                          self.manual_account_root.resolve() == result.account_root.resolve())
-        self.environment_ok = result.version == TARGET_VERSION and matching_path
+        self.environment_ok = result.version in SUPPORTED_WECHAT_VERSIONS and matching_path
         self.expected_account_id = result.account_id if self.environment_ok else None
         self.diagnostic_code = "" if self.environment_ok else (
             "ACCOUNT_MISMATCH" if not matching_path else "UNSUPPORTED_VERSION"
@@ -283,7 +285,7 @@ class WizardState:
         lines = [STEP_TITLES[self.step], self.status_text,
                  "检测版本：" + self.detected_version]
         if self.step is GuiStep.ENVIRONMENT:
-            lines.extend(("目标版本：" + TARGET_VERSION,
+            lines.extend(("目标版本：" + "、".join(TARGET_VERSIONS),
                           "微信状态：" + ("已运行" if self.environment_ok else "待确认"),
                           "程序目录：" + str(DEFAULT_ROOT),
                           "导出目录：" + str(DEFAULT_ROOT / "exports"), self.environment_text))
@@ -532,7 +534,7 @@ class WizardWindow:
         self.filedialog = filedialog
         self.controller = controller
         self.root = tk.Tk()
-        self.root.title("微信文字聊天导出 · 4.1.13.63")
+        self.root.title("微信文字聊天导出 · 4.1.13.63 / 4.1.13.65")
         self.root.geometry("880x510")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         frame = ttk.Frame(self.root, padding=20)

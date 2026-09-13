@@ -17,6 +17,7 @@ from .discovery_sources import (
 )
 from .discovery_windows import (
     SUPPORTED_WECHAT_VERSION,
+    SUPPORTED_WECHAT_VERSIONS,
     ProcessInfo,
     WindowsProcessSource,
     get_file_version,
@@ -80,7 +81,7 @@ def discover_current_account(
 
     supported = tuple(
         sorted(
-            (item for item in running if item.version == SUPPORTED_WECHAT_VERSION),
+            (item for item in running if item.version in SUPPORTED_WECHAT_VERSIONS),
             key=lambda item: (
                 item.pid,
                 os.path.normcase(os.path.abspath(str(item.executable))),

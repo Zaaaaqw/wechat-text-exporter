@@ -24,6 +24,17 @@ def _inspected(state: WizardState, account_root: Path) -> None:
     ))
 
 
+def test_gui_accepts_411365_discovery_without_collapsing_version_label(tmp_path):
+    state = WizardState()
+    state.on_inspection(DiscoveryResult(
+        Path("Weixin.exe"), "4.1.13.65", 65, "fixture-account",
+        tmp_path, tmp_path / "db_storage",
+    ))
+    assert state.environment_ok
+    assert state.detected_version == "4.1.13.65"
+    assert "4.1.13.63、4.1.13.65" in state.render_text()
+
+
 def test_step_order_buttons_and_manual_directory(tmp_path: Path) -> None:
     state = WizardState()
     assert [step.value for step in GuiStep] == [
