@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 
 CHECKSUM_FILES = frozenset(("checksums.sha256", "SHA256SUMS.txt"))
+SUPPORTED_VERSIONS = frozenset(("4.1.13.63", "4.1.13.65"))
 
 
 def _integer(root: ET.Element, name: str) -> int:
@@ -85,7 +86,7 @@ def write_release_evidence(
     except (KeyError, TypeError, ValueError):
         raise ValueError("invalid coverage summary") from None
     if (
-        application_version != "4.1.13.63"
+        application_version not in SUPPORTED_VERSIONS
         or passed < 0
         or failures != 0
         or errors != 0

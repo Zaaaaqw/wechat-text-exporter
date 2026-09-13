@@ -12,7 +12,7 @@ import sys
 from typing import Dict, Iterable, List, Tuple
 
 
-VERSION = "4.1.13.63"
+VERSIONS = frozenset(("4.1.13.63", "4.1.13.65"))
 ROLES = ("contacts", "group_members", "messages")
 CHECKS = ("discovery", "access", "cipher", "schema")
 STATUSES = ("pass", "fail")
@@ -53,7 +53,7 @@ def collect(
     databases: Iterable[str],
     checks: Iterable[str],
 ) -> dict:
-    if application_version != VERSION:
+    if application_version not in VERSIONS:
         raise EvidenceError("UNSUPPORTED_VERSION")
     if not isinstance(os_version, str) or not os_version.strip() or len(os_version) > 256:
         raise EvidenceError("INVALID_OS_VERSION")

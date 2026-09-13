@@ -211,7 +211,7 @@ Copy-Item -LiteralPath $pythonLicense -Destination `
           (Join-Path $licenseDirectory "python-3.9.0-LICENSE.txt") -ErrorAction Stop
 & $venvPython (Join-Path $project "scripts\release_evidence.py") `
     --release $release --junit $junitPath --coverage $coveragePath `
-    --application-version "4.1.13.63" --coverage-threshold 85
+    --application-version "4.1.13.65" --coverage-threshold 85
 Assert-NativeSuccess "write release evidence"
 Assert-ReleaseHashes $release
 Write-Output "BUILT: $release"

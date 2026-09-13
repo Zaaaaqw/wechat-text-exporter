@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT = ROOT / "scripts" / "metadata_preflight.py"
 EVIDENCE = ROOT / "scripts" / "release_evidence.py"
 ACCEPTANCE = ROOT / "docs" / "validation" / "4.1.13.63-acceptance.md"
+ACCEPTANCE_65 = ROOT / "docs" / "validation" / "4.1.13.65-acceptance.md"
 
 
 def _load(path: Path, name: str):
@@ -45,6 +46,38 @@ def test_acceptance_template_is_unclaimed_and_aggregate_only() -> None:
         "message_body", "access_material", "raw_key",
     ):
         assert forbidden not in text.casefold()
+
+
+def test_411365_acceptance_records_only_verified_access_progress() -> None:
+    text = ACCEPTANCE_65.read_text("utf-8")
+    assert "31 of 31 database first pages authenticated" in text
+    assert "- production_profile: `UNVALIDATED`" in text
+    assert "- schema: `NOT_RUN`" in text
+    assert "- messages: `NOT_RUN`" in text
+    for forbidden in ("account_id", "account_root", "message_body", "raw_key"):
+        assert forbidden not in text.casefold()
+
+
+def test_411365_metadata_and_release_version_are_accepted(tmp_path: Path) -> None:
+    preflight = _load(PREFLIGHT, "metadata_preflight_411365")
+    metadata = preflight.collect("4.1.13.65", "Windows fixture", (), ())
+    assert metadata["application_version"] == "4.1.13.65"
+
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / "app.exe").write_bytes(b"fixture executable")
+    junit = tmp_path / "junit.xml"
+    junit.write_text('<testsuite tests="1" failures="0" errors="0" skipped="0"/>')
+    coverage = tmp_path / "coverage.xml"
+    coverage.write_text('<coverage line-rate="0.9"/>')
+    evidence = _load(EVIDENCE, "release_evidence_411365")
+    evidence.write_release_evidence(
+        release, junit, coverage, application_version="4.1.13.65",
+        coverage_threshold=85,
+    )
+    assert "application_version=4.1.13.65" in (
+        release / "test-summary.txt"
+    ).read_text("utf-8")
 
 
 def test_metadata_preflight_reads_only_schema_and_never_emits_path(tmp_path: Path) -> None:
