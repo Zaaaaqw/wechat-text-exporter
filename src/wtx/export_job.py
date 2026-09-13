@@ -6,7 +6,7 @@ validation. Synthetic fixture injection is deliberately explicit.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 import hashlib
@@ -48,6 +48,8 @@ class ExportRequest:
     export_root: Path
     manual_account_root: Path | None = None
     wait_for_exit: Callable[[Event], None] | None = None
+    expected_account_id: str | None = field(default=None, repr=False)
+    expected_account_root: Path | None = field(default=None, repr=False)
 
 
 class ProgressStatus(str, Enum):
@@ -160,6 +162,16 @@ class ExportJob:
             if discovery.version != "4.1.13.63" or not discovery.account_id:
                 raise ExportJobError("UNSUPPORTED_VERSION")
             account_root = discovery.account_root.resolve()
+            try:
+                expected_root = (None if request.expected_account_root is None else
+                                 Path(request.expected_account_root).resolve(strict=True))
+            except (OSError, ValueError):
+                raise ExportJobError("ACCOUNT_CHANGED") from None
+            if ((request.expected_account_id is not None
+                 and discovery.account_id != request.expected_account_id)
+                    or (expected_root is not None and
+                        os.path.normcase(str(expected_root)) != os.path.normcase(str(account_root)))):
+                raise ExportJobError("ACCOUNT_CHANGED")
             if (
                 account_root.name.casefold() != discovery.account_id.casefold()
                 or discovery.db_storage.resolve() != account_root / "db_storage"

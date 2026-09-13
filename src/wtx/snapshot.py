@@ -393,16 +393,20 @@ def _source_identities(paths: Sequence[Path], cancel: Event) -> tuple:
 def _default_process_names() -> Tuple[str, ...]:
     if os.name != "nt":
         return ()
-    completed = subprocess.run(
-        ("tasklist.exe", "/FO", "CSV", "/NH"),
-        check=False,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        completed = subprocess.run(
+            ("tasklist.exe", "/FO", "CSV", "/NH"),
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        raise SnapshotError("PROCESS_CHECK_FAILED") from None
     if completed.returncode != 0:
         raise SnapshotError("PROCESS_CHECK_FAILED")
     return tuple(row[0] for row in csv.reader(completed.stdout.splitlines()) if row)

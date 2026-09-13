@@ -472,3 +472,24 @@ def test_verify_source_unchanged_rejects_cross_file_mutation_during_last_hash(
 
     assert not SnapshotService.verify_source_unchanged(result, source)
     assert hashed == [first, second]
+
+
+def test_tasklist_timeout_has_stable_process_diagnostic(monkeypatch) -> None:
+    import os
+    import subprocess
+    import pytest
+    import wtx.snapshot as snapshot
+
+    if os.name != "nt":
+        pytest.skip("Windows tasklist probe")
+    seen = {}
+
+    def timeout_probe(*args, **kwargs):
+        seen.update(kwargs)
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(snapshot.subprocess, "run", timeout_probe)
+    with pytest.raises(snapshot.SnapshotError) as raised:
+        snapshot._default_process_names()
+    assert raised.value.code == "PROCESS_CHECK_FAILED"
+    assert seen["timeout"] <= 5

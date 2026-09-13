@@ -6,7 +6,7 @@ passes access material, message rows, or exception strings to a widget.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
 import os
@@ -25,7 +25,7 @@ from .discovery_windows import WindowsProcessSource
 from .export_job import ExportJob, ExportJobError, ExportRequest, ProgressEvent
 from .manifest_models import ExportSummary
 from .pipeline import PipelinePhase
-from .snapshot import _default_process_names
+from .snapshot import SnapshotError, _default_process_names
 
 
 DEFAULT_ROOT = Path(r"D:\WeChatTextExporter")
@@ -113,6 +113,7 @@ class WizardState:
     environment_ok: bool = False
     detected_version: str = "待检测"
     account_fingerprint: str = "待识别"
+    expected_account_id: str | None = field(default=None, repr=False)
     detected_account_root: Path | None = None
 
     @property
@@ -125,7 +126,10 @@ class WizardState:
 
     @property
     def can_start(self) -> bool:
-        return not self.running and not self.inspecting and self.environment_ok and self.step is GuiStep.SNAPSHOT
+        return (not self.running and not self.inspecting and self.environment_ok
+                and self.expected_account_id is not None
+                and self.detected_account_root is not None
+                and self.step is GuiStep.SNAPSHOT)
 
     @property
     def can_retry_snapshot(self) -> bool:
@@ -152,11 +156,19 @@ class WizardState:
 
     def select_account(self, path: Path) -> None:
         path = Path(path)
-        if self.running or not validate_account_root(path):
+        if self.running:
+            raise ValueError("WORKER_RUNNING")
+        self.inspecting = False
+        self.environment_ok = False
+        self.expected_account_id = None
+        self.manual_account_root = None
+        self.detected_account_root = None
+        self.account_fingerprint = "待识别"
+        if not validate_account_root(path):
             self.diagnostic_code = "DATABASE_STORAGE_NOT_FOUND"
+            self.status_text = "所选目录缺少必需的 db_storage 结构"
             raise ValueError(self.diagnostic_code)
         self.manual_account_root = path
-        self.environment_ok = False
         self.diagnostic_code = ""
         self.status_text = "数据目录结构已确认；仍需核对当前登录账号"
 
@@ -170,6 +182,7 @@ class WizardState:
         matching_path = (self.manual_account_root is None or
                          self.manual_account_root.resolve() == result.account_root.resolve())
         self.environment_ok = result.version == TARGET_VERSION and matching_path
+        self.expected_account_id = result.account_id if self.environment_ok else None
         self.diagnostic_code = "" if self.environment_ok else (
             "ACCOUNT_MISMATCH" if not matching_path else "UNSUPPORTED_VERSION"
         )
@@ -178,6 +191,9 @@ class WizardState:
     def on_inspection_error(self, code: str, version: str = "待检测") -> None:
         self.inspecting = False
         self.environment_ok = False
+        self.expected_account_id = None
+        self.detected_account_root = None
+        self.account_fingerprint = "待识别"
         self.detected_version = version
         self.diagnostic_code = _safe_code(code)
         self.status_text = "环境诊断：" + self.diagnostic_code
@@ -348,17 +364,24 @@ class WizardController:
         self.closing = False
         self._process_names = process_names
         self._inspector = inspector
+        self._scan_sequence = 0
 
     @property
     def ready_to_close(self) -> bool:
         return self.closing and (self.worker is None or not self.worker.is_alive())
+
+    @property
+    def can_scan(self) -> bool:
+        return (self.state.step in (GuiStep.ENVIRONMENT, GuiStep.ACCOUNT)
+                and not self.state.running and not self.state.inspecting
+                and (self.worker is None or not self.worker.is_alive()))
 
     def _wait_for_exit(self, cancel: Event) -> None:
         announced = False
         while not cancel.is_set():
             try:
                 running = any(name.casefold() in _PROCESS_NAMES for name in self._process_names())
-            except OSError:
+            except (OSError, SnapshotError):
                 raise ExportJobError("PROCESS_CHECK_FAILED") from None
             if running and announced:
                 announced = False
@@ -377,6 +400,8 @@ class WizardController:
             self.root / "work", self.root / "snapshots", self.root / "exports",
             manual_account_root=self.state.manual_account_root,
             wait_for_exit=self._wait_for_exit,
+            expected_account_id=self.state.expected_account_id,
+            expected_account_root=self.state.detected_account_root,
         )
 
     def scan(self) -> None:
@@ -386,18 +411,24 @@ class WizardController:
             raise ValueError("WORKER_RUNNING")
         self.state.inspecting = True
         self.state.environment_ok = False
+        self.state.expected_account_id = None
+        self.state.detected_account_root = None
+        self.state.account_fingerprint = "待识别"
+        self.state.detected_version = "待检测"
         self.state.status_text = "正在检查运行中的微信和当前账号目录"
         manual = self.state.manual_account_root
+        self._scan_sequence += 1
+        sequence = self._scan_sequence
 
         def work() -> None:
             try:
                 result = self._inspector(manual)
-                self.events.put(("inspection", result))
+                self.events.put(("inspection", (sequence, result)))
             except DiscoveryError as error:
                 version = error.detail if error.code == "UNSUPPORTED_VERSION" else "待检测"
-                self.events.put(("inspection_error", (error.code, version)))
+                self.events.put(("inspection_error", (sequence, error.code, version)))
             except Exception:
-                self.events.put(("inspection_error", ("DISCOVERY_FAILED", "待检测")))
+                self.events.put(("inspection_error", (sequence, "DISCOVERY_FAILED", "待检测")))
 
         self.worker = Thread(target=work, name="wtx-inspection-worker", daemon=False)
         self.worker.start()
@@ -464,9 +495,13 @@ class WizardController:
             elif kind == "exit_waiting":
                 self.state.on_exit_waiting()
             elif kind == "inspection":
-                self.state.on_inspection(value)
+                sequence, result = value
+                if sequence == self._scan_sequence and self.state.inspecting:
+                    self.state.on_inspection(result)
             elif kind == "inspection_error":
-                self.state.on_inspection_error(*value)
+                sequence, code, version = value
+                if sequence == self._scan_sequence and self.state.inspecting:
+                    self.state.on_inspection_error(code, version)
             elif kind == "success":
                 summary, delivery, snapshot = value
                 self.state.snapshot_root = snapshot
@@ -526,7 +561,7 @@ class WizardWindow:
         enabled = {
             "back": state.can_back, "next": state.can_next,
             "browse": state.step is GuiStep.ACCOUNT and not state.running,
-            "scan": state.step in (GuiStep.ENVIRONMENT, GuiStep.ACCOUNT) and not state.running and not state.inspecting,
+            "scan": self.controller.can_scan,
             "start": state.can_start, "retry": state.can_retry_snapshot,
             "snapshot": state.can_create_snapshot,
             "cancel": state.running and not state.cancelling,

@@ -224,3 +224,96 @@ def test_close_during_wait_for_exit_releases_worker(tmp_path: Path) -> None:
     controller.drain_events()
     assert controller.ready_to_close
     assert controller.state.diagnostic_code == "CANCELLED"
+
+
+def test_preflight_identity_is_bound_to_export_request(tmp_path: Path) -> None:
+    account = tmp_path / "account"
+    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.63", 7,
+                             "private-id", account, account / "db_storage")
+    controller = WizardController(object(), tmp_path, inspector=lambda _: result)
+    controller.scan()
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+    request = controller._request()
+    assert request.expected_account_id == "private-id"
+    assert request.expected_account_root == account
+    assert "private-id" not in controller.state.render_text()
+
+
+def test_invalid_manual_reselection_clears_prior_account_readiness(tmp_path: Path) -> None:
+    account = tmp_path / "account"
+    for role in ("contact", "message", "session"):
+        (account / "db_storage" / role).mkdir(parents=True)
+    state = WizardState()
+    state.next()
+    state.select_account(account)
+    _inspected(state, account)
+    state.next()
+    assert state.can_start
+    with pytest.raises(ValueError):
+        state.select_account(tmp_path / "invalid")
+    assert not state.can_start
+    assert state.expected_account_id is None
+    assert state.manual_account_root is None
+    assert state.diagnostic_code == "DATABASE_STORAGE_NOT_FOUND"
+
+
+def test_late_inspection_cannot_restore_invalid_reselection(tmp_path: Path) -> None:
+    account = tmp_path / "account"
+    for role in ("contact", "message", "session"):
+        (account / "db_storage" / role).mkdir(parents=True)
+    entered = Event()
+    release = Event()
+    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.63", 7,
+                             "account", account, account / "db_storage")
+
+    def inspect(_):
+        entered.set()
+        assert release.wait(3)
+        return result
+
+    controller = WizardController(object(), tmp_path, inspector=inspect)
+    controller.state.next()
+    controller.state.select_account(account)
+    controller.scan()
+    assert entered.wait(3)
+    with pytest.raises(ValueError):
+        controller.state.select_account(tmp_path / "invalid")
+    assert not controller.can_scan
+    release.set()
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+    assert controller.can_scan
+    controller.state.next()
+    assert not controller.state.can_start
+    assert controller.state.diagnostic_code == "DATABASE_STORAGE_NOT_FOUND"
+
+
+def test_process_probe_failure_ends_wait_and_close(tmp_path: Path) -> None:
+    from wtx.snapshot import SnapshotError
+
+    class WaitJob:
+        last_snapshot = None
+        last_delivery = None
+
+        def run(self, request, progress, cancel):
+            progress(ProgressEvent(PipelinePhase.ACCESS_READY))
+            request.wait_for_exit(cancel)
+            raise AssertionError("probe failure should stop worker")
+
+    def bad_probe():
+        raise SnapshotError("PROCESS_CHECK_FAILED")
+
+    controller = WizardController(WaitJob(), tmp_path, process_names=bad_probe)
+    controller.state.next()
+    controller.state.next()
+    _inspected(controller.state, tmp_path)
+    controller.start()
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+    controller.request_close()
+    assert controller.ready_to_close
+    assert controller.state.diagnostic_code == "PROCESS_CHECK_FAILED"

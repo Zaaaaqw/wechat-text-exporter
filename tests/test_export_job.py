@@ -440,6 +440,52 @@ def test_successful_shard_ledger_must_remain_identity_bound(tmp_path: Path) -> N
     assert raised.value.code == "DIAGNOSTICS_MISSING"
 
 
+def test_expected_account_switch_rejected_before_material_collection(tmp_path: Path) -> None:
+    job, request, provider, _, discovery = _fixture(tmp_path)
+    other_root = tmp_path / "other-account"
+    other = replace(discovery, account_id="other-account", account_root=other_root,
+                    db_storage=other_root / "db_storage")
+    job._discover = lambda _: other
+    bound = replace(request, expected_account_id=discovery.account_id,
+                    expected_account_root=discovery.account_root)
+    with pytest.raises(ExportJobError) as raised:
+        job.run(bound, lambda _: None, Event())
+    assert raised.value.code == "ACCOUNT_CHANGED"
+    assert not provider.materials
+    assert not request.snapshot_root.exists()
+
+
+def test_expected_account_match_continues_normally(tmp_path: Path) -> None:
+    job, request, provider, _, discovery = _fixture(tmp_path)
+    bound = replace(request, expected_account_id=discovery.account_id,
+                    expected_account_root=discovery.account_root)
+    assert job.run(bound, lambda _: None, Event()).total_message_count == 3
+    assert len(provider.materials) == 1
+
+
+def test_gui_bound_account_switch_stops_real_job(tmp_path: Path) -> None:
+    from wtx.gui import WizardController
+
+    job, _, provider, _, discovery = _fixture(tmp_path)
+    other_root = tmp_path / "other-account"
+    job._discover = lambda _: replace(discovery, account_id="other-account",
+                                      account_root=other_root,
+                                      db_storage=other_root / "db_storage")
+    controller = WizardController(job, tmp_path / "output", inspector=lambda _: discovery)
+    controller.scan()
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+    controller.state.next()
+    controller.state.next()
+    controller.start()
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+    assert controller.state.diagnostic_code == "ACCOUNT_CHANGED"
+    assert not provider.materials
+
+
 def test_all_message_shards_failed_during_decode_stops(tmp_path: Path) -> None:
     job, request, provider, storage, _ = _fixture(tmp_path, bad_shard=True, corrupt_cipher=True)
     job._database_roles[DatabaseRole.MESSAGES] = ("bad.db",)
