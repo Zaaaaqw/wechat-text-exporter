@@ -171,6 +171,8 @@ def test_synthetic_complete_export_and_source_unchanged(tmp_path: Path) -> None:
     assert events[-2].status is ProgressStatus.STAGED
     assert events[-1].status is ProgressStatus.VERIFIED
     assert summary.total_message_count == 3
+    assert summary.successful_shards == ("main.db",)
+    assert events[-1].completed_shards == 1
     assert summary.single_conversation_count == 1
     assert summary.group_conversation_count == 1
     assert _hash(storage / "main.db") == before
@@ -413,8 +415,29 @@ def test_partial_shard_diagnostics_survive_verified_index_reuse(tmp_path: Path) 
     first = job.run(request, lambda _: None, Event())
     second = job.run(request, lambda _: None, Event())
     assert second.total_message_count == first.total_message_count == 3
+    assert second.successful_shards == first.successful_shards == ("main.db",)
     assert second.diagnostics == first.diagnostics == job.last_diagnostics
     assert any(item.code == "SCHEMA_UNSUPPORTED" for item in second.diagnostics)
+
+
+def test_successful_shard_count_survives_multiple_shards_and_resume(tmp_path: Path) -> None:
+    job, request, _, storage, _ = _fixture(tmp_path, bad_shard=True)
+    _encrypted_database(storage / "bad.db")
+    first = job.run(request, lambda _: None, Event())
+    second = job.run(request, lambda _: None, Event())
+    assert first.successful_shards == second.successful_shards == ("bad.db", "main.db")
+
+
+def test_successful_shard_ledger_must_remain_identity_bound(tmp_path: Path) -> None:
+    job, request, _, _, _ = _fixture(tmp_path)
+    job.run(request, lambda _: None, Event())
+    (ledger,) = tuple((request.working_root / "index").glob("*/diagnostics.json"))
+    document = json.loads(ledger.read_text("utf-8"))
+    del document["successful_shards"]
+    ledger.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "DIAGNOSTICS_MISSING"
 
 
 def test_all_message_shards_failed_during_decode_stops(tmp_path: Path) -> None:

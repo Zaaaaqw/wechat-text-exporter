@@ -10,9 +10,10 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import queue
+import re
 import shutil
 from threading import Event, Thread
 from typing import Callable
@@ -31,6 +32,23 @@ DEFAULT_ROOT = Path(r"D:\WeChatTextExporter")
 TARGET_VERSION = "4.1.13.63"
 POLL_MS = 100
 _PROCESS_NAMES = frozenset(("weixin.exe", "wechat.exe"))
+_PUBLIC_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
+
+
+def _safe_code(value: str) -> str:
+    return value if isinstance(value, str) and _PUBLIC_CODE.fullmatch(value) else "DIAGNOSTIC_INVALID"
+
+
+def _safe_shard_name(value: str) -> str:
+    """Render only a short database-relative name, never an absolute path."""
+    if (not isinstance(value, str) or len(value) > 256 or "\\" in value
+            or any(ord(char) < 32 for char in value)):
+        return ""
+    path = PurePosixPath(value)
+    if (path.is_absolute() or Path(value).drive or ".." in path.parts
+            or path.as_posix() in ("", ".")):
+        return ""
+    return path.as_posix()
 
 
 class GuiStep(str, Enum):
@@ -58,6 +76,17 @@ _PHASE_LABELS = {
     PipelinePhase.EXPORTED: "CSV、JSON、HTML 已生成",
     PipelinePhase.VERIFIED: "校验清单已验证",
 }
+_EXPORT_TASKS = (
+    ("复制快照", PipelinePhase.SNAPSHOT_READY),
+    ("校验快照", PipelinePhase.SNAPSHOT_READY),
+    ("验证数据库", PipelinePhase.DECODED),
+    ("解析联系人", PipelinePhase.PARSED),
+    ("解析群聊", PipelinePhase.PARSED),
+    ("解析消息分片", PipelinePhase.PARSED),
+    ("去重排序", PipelinePhase.PARSED),
+    ("生成 CSV、JSON、HTML", PipelinePhase.EXPORTED),
+    ("生成校验清单", PipelinePhase.VERIFIED),
+)
 
 
 @dataclass
@@ -69,8 +98,10 @@ class WizardState:
     running: bool = False
     cancelling: bool = False
     waiting_for_exit: bool = False
+    exit_ready: bool = False
     phase: PipelinePhase | None = None
     message_count: int = 0
+    completed_shards: int = 0
     diagnostic_code: str = ""
     diagnostic_codes: tuple[str, ...] = ()
     summary: ExportSummary | None = None
@@ -100,6 +131,10 @@ class WizardState:
     def can_retry_snapshot(self) -> bool:
         return (not self.running and self.snapshot_root is not None
                 and (self.snapshot_root / "snapshot.json").is_file())
+
+    @property
+    def can_create_snapshot(self) -> bool:
+        return self.running and self.waiting_for_exit and self.exit_ready and not self.cancelling
 
     @property
     def can_open_results(self) -> bool:
@@ -144,8 +179,8 @@ class WizardState:
         self.inspecting = False
         self.environment_ok = False
         self.detected_version = version
-        self.diagnostic_code = code
-        self.status_text = "环境诊断：" + code
+        self.diagnostic_code = _safe_code(code)
+        self.status_text = "环境诊断：" + self.diagnostic_code
 
     def start(self) -> None:
         if not self.can_start:
@@ -153,8 +188,10 @@ class WizardState:
         self.running = True
         self.cancelling = False
         self.waiting_for_exit = False
+        self.exit_ready = False
         self.phase = None
         self.message_count = 0
+        self.completed_shards = 0
         self.summary = None
         self.delivery_root = None
         self.diagnostic_code = ""
@@ -166,7 +203,10 @@ class WizardState:
             return
         self.phase = event.phase
         self.message_count = max(self.message_count, event.message_count)
+        self.completed_shards = max(self.completed_shards, event.completed_shards)
         self.waiting_for_exit = event.phase is PipelinePhase.ACCESS_READY
+        if not self.waiting_for_exit:
+            self.exit_ready = False
         if event.phase in (PipelinePhase.SNAPSHOT_READY, PipelinePhase.DECODED,
                            PipelinePhase.PARSED, PipelinePhase.EXPORTED,
                            PipelinePhase.VERIFIED):
@@ -174,6 +214,16 @@ class WizardState:
         self.status_text = _PHASE_LABELS[event.phase]
         if event.resumed:
             self.status_text += "（已复用有效进度）"
+
+    def on_exit_ready(self) -> None:
+        if self.running and self.waiting_for_exit:
+            self.exit_ready = True
+            self.status_text = "微信已退出，请点击“创建快照”"
+
+    def on_exit_waiting(self) -> None:
+        if self.running and self.waiting_for_exit:
+            self.exit_ready = False
+            self.status_text = "微信重新运行；请退出后再创建快照"
 
     def cancel(self) -> None:
         if self.running:
@@ -184,18 +234,19 @@ class WizardState:
         self.running = False
         self.cancelling = False
         self.waiting_for_exit = False
-        self.diagnostic_code = error.code
-        self.diagnostic_codes = tuple(item.code for item in error.diagnostics)
+        self.exit_ready = False
+        self.diagnostic_code = _safe_code(error.code)
+        self.diagnostic_codes = tuple(_safe_code(item.code) for item in error.diagnostics)
         if snapshot_root is not None:
             self.snapshot_root = Path(snapshot_root)
-        self.status_text = "任务停止：" + error.code
+        self.status_text = "任务停止：" + self.diagnostic_code
 
     def retry_from_snapshot(self) -> None:
         if not self.can_retry_snapshot:
             raise ValueError("SNAPSHOT_NOT_READY")
         self.step = GuiStep.SNAPSHOT
         self.start()
-        self.status_text = "正在校验并复用现有快照"
+        self.status_text = "正在重新读取访问配置，并尝试复用已验证快照"
 
     def on_success(self, summary: ExportSummary, delivery_root: Path | None) -> None:
         self.summary = summary
@@ -203,8 +254,9 @@ class WizardState:
         self.running = False
         self.cancelling = False
         self.waiting_for_exit = False
+        self.exit_ready = False
         self.step = GuiStep.REPORT
-        self.diagnostic_codes = tuple(item.code for item in summary.diagnostics)
+        self.diagnostic_codes = tuple(_safe_code(item.code) for item in summary.diagnostics)
         self.status_text = "导出完成，校验通过"
 
     def render_text(self) -> str:
@@ -213,31 +265,45 @@ class WizardState:
         if self.step is GuiStep.ENVIRONMENT:
             lines.extend(("目标版本：" + TARGET_VERSION,
                           "微信状态：" + ("已运行" if self.environment_ok else "待确认"),
-                          "程序目录：" + str(DEFAULT_ROOT), self.environment_text))
+                          "程序目录：" + str(DEFAULT_ROOT),
+                          "导出目录：" + str(DEFAULT_ROOT / "exports"), self.environment_text))
         elif self.step is GuiStep.ACCOUNT:
             lines.append("当前账号摘要：" + self.account_fingerprint)
             path = self.manual_account_root or self.detected_account_root
             lines.append("数据目录：" + (str(path) if path else "待选择或自动识别"))
         elif self.step in (GuiStep.SNAPSHOT, GuiStep.EXPORT):
             lines.append("文字消息：" + str(self.message_count))
+            lines.append("已完成消息分片：" + str(self.completed_shards))
             if self.step is GuiStep.SNAPSHOT:
                 lines.append("读取访问配置后请自行退出微信；程序不会结束微信进程")
             else:
-                lines.extend("· " + label for label in _PHASE_LABELS.values())
+                achieved = tuple(PipelinePhase).index(self.phase) if self.phase else -1
+                lines.extend(("✓ " if achieved >= tuple(PipelinePhase).index(phase) else "○ ") + label
+                             for label, phase in _EXPORT_TASKS)
         elif self.summary is not None:
             item = self.summary
+            omitted = tuple(diag for diag in item.diagnostics
+                            if diag.code.startswith("SHARD_") or diag.code == "SCHEMA_UNSUPPORTED")
             lines.extend((
                 "单聊：" + str(item.single_conversation_count),
                 "群聊：" + str(item.group_conversation_count),
                 "文字消息：" + str(item.total_message_count),
+                "成功分片：" + str(len(item.successful_shards)),
                 "最早：" + (item.earliest.isoformat() if item.earliest else "—"),
                 "最晚：" + (item.latest.isoformat() if item.latest else "—"),
-                "异常分片：" + str(len(item.diagnostics)),
+                "异常分片：" + str(len(omitted)),
                 "输出目录：" + (str(self.delivery_root) if self.delivery_root else "—"),
             ))
         if self.diagnostic_code:
             lines.append("诊断：" + self.diagnostic_code)
         lines.extend("分片诊断：" + code for code in self.diagnostic_codes)
+        if self.summary is not None:
+            for item in self.summary.diagnostics:
+                if not (item.code.startswith("SHARD_") or item.code == "SCHEMA_UNSUPPORTED"):
+                    continue
+                name = _safe_shard_name(item.relative_path)
+                if name:
+                    lines.append("遗漏项：" + name + " · " + _safe_code(item.code))
         return "\n".join(lines)
 
 
@@ -277,6 +343,7 @@ class WizardController:
         self.state = WizardState(environment_text=environment_summary())
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.cancel_event = Event()
+        self._snapshot_release = Event()
         self.worker: Thread | None = None
         self.closing = False
         self._process_names = process_names
@@ -287,13 +354,21 @@ class WizardController:
         return self.closing and (self.worker is None or not self.worker.is_alive())
 
     def _wait_for_exit(self, cancel: Event) -> None:
+        announced = False
         while not cancel.is_set():
             try:
                 running = any(name.casefold() in _PROCESS_NAMES for name in self._process_names())
             except OSError:
                 raise ExportJobError("PROCESS_CHECK_FAILED") from None
-            if not running:
+            if running and announced:
+                announced = False
+                self._snapshot_release.clear()
+                self.events.put(("exit_waiting", None))
+            elif not running and self._snapshot_release.is_set():
                 return
+            elif not running and not announced:
+                announced = True
+                self.events.put(("exit_ready", None))
             cancel.wait(0.25)
         raise ExportJobError("CANCELLED")
 
@@ -335,6 +410,7 @@ class WizardController:
 
     def _launch_request(self) -> None:
         self.cancel_event = Event()
+        self._snapshot_release = Event()
         request = self._request()
 
         def work() -> None:
@@ -364,6 +440,13 @@ class WizardController:
         self.state.cancel()
         self.cancel_event.set()
 
+    def create_snapshot(self) -> None:
+        if not self.state.can_create_snapshot:
+            raise ValueError("SNAPSHOT_NOT_READY")
+        self._snapshot_release.set()
+        self.state.exit_ready = False
+        self.state.status_text = "正在创建只读快照"
+
     def request_close(self) -> None:
         self.closing = True
         self.cancel()
@@ -376,6 +459,10 @@ class WizardController:
                 break
             if kind == "progress":
                 self.state.on_progress(value)
+            elif kind == "exit_ready":
+                self.state.on_exit_ready()
+            elif kind == "exit_waiting":
+                self.state.on_exit_waiting()
             elif kind == "inspection":
                 self.state.on_inspection(value)
             elif kind == "inspection_error":
@@ -417,7 +504,8 @@ class WizardWindow:
             "browse": ttk.Button(controls, text="选择数据目录", command=self._browse),
             "scan": ttk.Button(controls, text="检测微信与账号", command=self._scan),
             "start": ttk.Button(controls, text="开始", command=self._start),
-            "retry": ttk.Button(controls, text="从快照重试", command=self._retry),
+            "snapshot": ttk.Button(controls, text="创建快照", command=self._create_snapshot),
+            "retry": ttk.Button(controls, text="重新打开微信后重试", command=self._retry),
             "cancel": ttk.Button(controls, text="取消", command=self._cancel),
             "folder": ttk.Button(controls, text="打开导出目录", command=self._open_folder),
             "html": ttk.Button(controls, text="打开 HTML", command=self._open_html),
@@ -440,6 +528,7 @@ class WizardWindow:
             "browse": state.step is GuiStep.ACCOUNT and not state.running,
             "scan": state.step in (GuiStep.ENVIRONMENT, GuiStep.ACCOUNT) and not state.running and not state.inspecting,
             "start": state.can_start, "retry": state.can_retry_snapshot,
+            "snapshot": state.can_create_snapshot,
             "cancel": state.running and not state.cancelling,
             "folder": state.can_open_results, "html": state.can_open_results,
             "diagnostics": bool(state.diagnostic_code or state.diagnostic_codes),
@@ -485,6 +574,10 @@ class WizardWindow:
 
     def _start(self) -> None:
         self.controller.start()
+        self._render()
+
+    def _create_snapshot(self) -> None:
+        self.controller.create_snapshot()
         self._render()
 
     def _retry(self) -> None:

@@ -46,8 +46,10 @@ class ExportSummary:
     earliest: datetime | None
     latest: datetime | None
     diagnostics: tuple[ShardDiagnostic, ...] = ()
+    successful_shards: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "successful_shards", tuple(self.successful_shards))
         if not self.application_version or not self.adapter_version:
             raise ValueError("versions must be nonempty")
         counts = (
@@ -70,6 +72,12 @@ class ExportSummary:
                 raise ValueError("summary times must be timezone-aware")
         if self.earliest is not None and self.earliest > self.latest:
             raise ValueError("time range is reversed")
+        if (any(not isinstance(name, str) or not name or Path(name).is_absolute()
+                       or Path(name).drive or "\\" in name or ".." in name.split("/")
+                       or not name.casefold().endswith(".db")
+                       for name in self.successful_shards)
+                or len(set(self.successful_shards)) != len(self.successful_shards)):
+            raise ValueError("successful_shards must be unique relative database names")
 
 
 @dataclass(frozen=True)

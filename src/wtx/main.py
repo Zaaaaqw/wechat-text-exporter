@@ -26,12 +26,14 @@ class _DemoJob:
                 raise ExportJobError("CANCELLED")
             progress(ProgressEvent(phase, message_count=3 if phase in (
                 PipelinePhase.PARSED, PipelinePhase.EXPORTED, PipelinePhase.VERIFIED
+            ) else 0, completed_shards=1 if phase in (
+                PipelinePhase.PARSED, PipelinePhase.EXPORTED, PipelinePhase.VERIFIED
             ) else 0))
         self.last_delivery = request.export_root / "demo-fixture"
         self.last_snapshot = request.snapshot_root
         at = datetime(2024, 1, 1, tzinfo=timezone(timedelta(hours=8)))
         return ExportSummary("4.1.13.63", "synthetic-demo", 1, 1, 3,
-                             at, at + timedelta(seconds=2))
+                             at, at + timedelta(seconds=2), successful_shards=("demo.db",))
 
 
 def run_demo_fixture() -> int:

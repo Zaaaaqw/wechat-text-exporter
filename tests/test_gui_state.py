@@ -2,7 +2,8 @@
 
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
+import time
 import os
 
 import pytest
@@ -57,8 +58,11 @@ def test_progress_wait_cancel_retry_and_private_render(tmp_path: Path) -> None:
     assert state.waiting_for_exit and "微信" in state.status_text
     state.on_progress(ProgressEvent(PipelinePhase.SNAPSHOT_READY))
     assert state.step is GuiStep.EXPORT and not state.waiting_for_exit
-    state.on_progress(ProgressEvent(PipelinePhase.PARSED, message_count=7))
+    state.on_progress(ProgressEvent(PipelinePhase.PARSED, message_count=7, completed_shards=2))
     assert state.message_count == 7
+    assert "已完成消息分片：2" in state.render_text()
+    assert "✓ 解析消息分片" in state.render_text()
+    assert "○ 生成校验清单" in state.render_text()
     state.cancel()
     assert state.cancelling and state.running
     (tmp_path / "snapshot.json").write_text("{}", encoding="utf-8")
@@ -83,12 +87,15 @@ def test_summary_and_diagnostics_are_codes_only(tmp_path: Path) -> None:
         datetime(2024, 1, 1, tzinfo=timezone.utc),
         datetime(2024, 1, 2, tzinfo=timezone.utc),
         (ShardDiagnostic("bad.db", "SHARD_BAD", "private body"),),
+        ("main.db",),
     )
     state.on_success(summary, tmp_path)
     assert state.step is GuiStep.REPORT and not state.running
     report = state.render_text()
     assert "单聊：1" in report and "群聊：1" in report and "文字消息：3" in report
     assert "SHARD_BAD" in report and "private body" not in report
+    assert "成功分片：1" in report
+    assert "bad.db" in report
     assert state.can_open_results
 
 
@@ -133,9 +140,23 @@ def test_real_profile_gate_is_not_bypassed(tmp_path: Path) -> None:
 
 
 def test_exit_wait_and_snapshot_retry(tmp_path: Path) -> None:
-    seen = iter((("weixin.exe",), ("WEIXIN.EXE",), ()))
-    controller = WizardController(object(), tmp_path, process_names=lambda: next(seen))
-    controller._wait_for_exit(Event())
+    controller = WizardController(object(), tmp_path, process_names=lambda: ())
+    controller.state.next()
+    controller.state.next()
+    _inspected(controller.state, tmp_path)
+    controller.state.start()
+    controller.state.on_progress(ProgressEvent(PipelinePhase.ACCESS_READY))
+    waiter = Thread(target=controller._wait_for_exit, args=(Event(),))
+    waiter.start()
+    for _ in range(100):
+        controller.drain_events()
+        if controller.state.can_create_snapshot:
+            break
+        time.sleep(.01)
+    assert controller.state.can_create_snapshot and waiter.is_alive()
+    controller.create_snapshot()
+    waiter.join(timeout=2)
+    assert not waiter.is_alive()
     cancelled = Event()
     cancelled.set()
     with pytest.raises(ExportJobError) as failure:
@@ -153,6 +174,7 @@ def test_headless_demo_and_environment(capsys) -> None:
     assert main(["--demo-fixture"]) == 0
     assert "DEMO_OK" in capsys.readouterr().out
     assert "操作系统：" in environment_summary()
+    assert "导出目录：" in WizardState().render_text()
 
 
 def test_background_inspection_gates_start_and_masks_account(tmp_path: Path) -> None:
@@ -173,3 +195,32 @@ def test_background_inspection_gates_start_and_masks_account(tmp_path: Path) -> 
     assert controller.state.can_start
     assert "private-account-id" not in controller.state.render_text()
     assert "4.1.13.63" in controller.state.render_text()
+
+
+def test_close_during_wait_for_exit_releases_worker(tmp_path: Path) -> None:
+    class WaitJob:
+        last_snapshot = None
+        last_delivery = None
+
+        def run(self, request, progress, cancel):
+            progress(ProgressEvent(PipelinePhase.ACCESS_READY))
+            request.wait_for_exit(cancel)
+            raise AssertionError("cancellation did not stop wait")
+
+    controller = WizardController(WaitJob(), tmp_path, process_names=lambda: ())
+    controller.state.next()
+    controller.state.next()
+    _inspected(controller.state, tmp_path)
+    controller.start()
+    for _ in range(100):
+        controller.drain_events()
+        if controller.state.can_create_snapshot:
+            break
+        time.sleep(.01)
+    assert controller.state.can_create_snapshot
+    controller.request_close()
+    assert controller.worker is not None
+    controller.worker.join(timeout=3)
+    controller.drain_events()
+    assert controller.ready_to_close
+    assert controller.state.diagnostic_code == "CANCELLED"

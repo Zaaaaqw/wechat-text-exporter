@@ -62,6 +62,7 @@ class ProgressEvent:
     status: ProgressStatus = ProgressStatus.COMPLETE
     resumed: bool = False
     message_count: int = 0
+    completed_shards: int = 0
 
 
 class ExportJobError(RuntimeError):
@@ -221,7 +222,7 @@ class ExportJob:
             adapter = self._schema_adapter
             assert adapter is not None  # _require_profile checks this.
             if self._rank(pipeline.phase) >= self._rank(PipelinePhase.PARSED):
-                self.last_diagnostics = self._load_diagnostics(pipeline, identity)
+                self.last_diagnostics, successful_shards = self._load_diagnostics(pipeline, identity)
                 index = pipeline.normalize((), cancel_requested=cancel.is_set)
             else:
                 contacts = self._contacts(decoded, adapter)
@@ -237,19 +238,22 @@ class ExportJob:
                     self.last_diagnostics = (*self.last_diagnostics, *parsed.diagnostics)
                     if not parsed.successful_shards:
                         raise ExportJobError("ALL_SHARDS_FAILED", self.last_diagnostics)
-                    self._save_diagnostics(pipeline, identity, self.last_diagnostics)
+                    self._save_diagnostics(pipeline, identity, self.last_diagnostics,
+                                           parsed.successful_shards)
 
                 index = pipeline.normalize(
                     checked_messages(), cancel_requested=cancel.is_set
                 )
+                successful_shards = tuple(sorted(parsed.successful_shards))
             self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
             with index:
                 self._verify_index(pipeline)
-                self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count)
+                self._emit(progress, PipelinePhase.PARSED, resumed=prior is not None and self._rank(prior) >= self._rank(PipelinePhase.PARSED), message_count=index.count, completed_shards=len(successful_shards))
                 self._verify_index(pipeline)
                 self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
                 self._check_cancel(cancel)
-                summary = self._summary(index, discovery.version, identity.adapter_version, self.last_diagnostics)
+                summary = self._summary(index, discovery.version, identity.adapter_version,
+                                        self.last_diagnostics, successful_shards)
                 self._validate_destinations(request, account_root)
                 root = Path(os.path.abspath(request.export_root))
                 root.mkdir(parents=True, exist_ok=True)
@@ -270,7 +274,8 @@ class ExportJob:
                 )
                 self._verify_index(pipeline)
                 self._advance(pipeline, PipelinePhase.EXPORTED)
-                self._emit(progress, PipelinePhase.EXPORTED, message_count=index.count)
+                self._emit(progress, PipelinePhase.EXPORTED, message_count=index.count,
+                           completed_shards=len(successful_shards))
                 self._verify_index(pipeline)
                 self._verify_decoded(decoded, failed_shards, decoded_identity, cancel)
                 self._check_cancel(cancel)
@@ -287,7 +292,8 @@ class ExportJob:
                 self._advance(pipeline, PipelinePhase.VERIFIED)
                 self.last_delivery = final
                 self.last_snapshot = snapshot.root
-                self._emit(progress, PipelinePhase.VERIFIED, message_count=index.count)
+                self._emit(progress, PipelinePhase.VERIFIED, message_count=index.count,
+                           completed_shards=len(successful_shards))
                 succeeded = True
                 return summary
         except ExportJobError:
@@ -577,9 +583,11 @@ class ExportJob:
     def _save_diagnostics(
         self, pipeline: MessagePipeline, identity: InputIdentity,
         diagnostics: Sequence[ShardDiagnostic],
+        successful_shards: Sequence[str],
     ) -> None:
         _atomic_json(self._diagnostic_path(pipeline), {
             "input_identity_digest": identity.digest(),
+            "successful_shards": sorted(set(successful_shards)),
             "diagnostics": [
                 {"relative_path": item.relative_path, "code": item.code, "detail": item.detail}
                 for item in diagnostics
@@ -588,7 +596,7 @@ class ExportJob:
 
     def _load_diagnostics(
         self, pipeline: MessagePipeline, identity: InputIdentity,
-    ) -> tuple[ShardDiagnostic, ...]:
+    ) -> tuple[tuple[ShardDiagnostic, ...], tuple[str, ...]]:
         try:
             path = self._diagnostic_path(pipeline)
             if path.is_symlink() or path.stat().st_size > 1024 * 1024:
@@ -599,7 +607,13 @@ class ExportJob:
             entries = document["diagnostics"]
             if not isinstance(entries, list):
                 raise ValueError("invalid diagnostics")
-            return tuple(ShardDiagnostic(**entry) for entry in entries)
+            successes = document["successful_shards"]
+            configured = {Path(name).name for name in self._database_roles[DatabaseRole.MESSAGES]}
+            if (not isinstance(successes, list) or not successes
+                    or any(not isinstance(name, str) or name not in configured for name in successes)
+                    or len(set(successes)) != len(successes)):
+                raise ValueError("invalid successful shards")
+            return tuple(ShardDiagnostic(**entry) for entry in entries), tuple(successes)
         except (OSError, ValueError, TypeError, KeyError):
             raise ExportJobError("DIAGNOSTICS_MISSING") from None
 
@@ -607,6 +621,7 @@ class ExportJob:
     def _summary(
         index: NormalizedIndex, application_version: str, adapter_version: str,
         diagnostics: Sequence[ShardDiagnostic] = (),
+        successful_shards: Sequence[str] = (),
     ) -> ExportSummary:
         direct: set[str] = set()
         groups: set[str] = set()
@@ -621,7 +636,7 @@ class ExportJob:
             count += 1
         return ExportSummary(
             application_version, adapter_version, len(direct), len(groups),
-            count, earliest, latest, tuple(diagnostics),
+            count, earliest, latest, tuple(diagnostics), tuple(successful_shards),
         )
 
     def _verify(
@@ -653,6 +668,7 @@ class ExportJob:
     def _emit(
         progress: Callable[[ProgressEvent], None], phase: PipelinePhase,
         *, resumed: bool = False, message_count: int = 0,
+        completed_shards: int = 0,
     ) -> None:
         try:
             status = (
@@ -660,7 +676,8 @@ class ExportJob:
                 else ProgressStatus.VERIFIED if phase is PipelinePhase.VERIFIED
                 else ProgressStatus.COMPLETE
             )
-            progress(ProgressEvent(phase, status, resumed, message_count))
+            progress(ProgressEvent(phase, status, resumed, message_count,
+                                   completed_shards))
         except Exception:
             # A presentation callback cannot invalidate an already verified run.
             pass
