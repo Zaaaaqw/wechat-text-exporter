@@ -151,6 +151,7 @@ class ExportJob:
         pipeline: MessagePipeline | None = None
         self.last_diagnostics = ()
         self.last_cleanup_failures = ()
+        self.last_snapshot = None
         try:
             self._require_profile()
             self._check_cancel(cancel)
@@ -184,6 +185,7 @@ class ExportJob:
             self._validate_destinations(replace(request, snapshot_root=snapshot_destination), account_root)
             snapshot = self._snapshot_service.create(discovery, snapshot_destination, cancel)
             self._check_snapshot_mapping(snapshot)
+            self.last_snapshot = snapshot.root
             self._emit(progress, PipelinePhase.SNAPSHOT_READY)
             self._check_cancel(cancel)
 
