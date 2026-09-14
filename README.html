@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>微信文字聊天导出器 4.1.13.65</title>
+  <style>
+    body{max-width:900px;margin:40px auto;padding:0 24px;font:16px/1.7 system-ui,sans-serif;color:#202124}
+    h1,h2{line-height:1.3} code{background:#f1f3f4;padding:.15em .35em;border-radius:4px}
+    .ok{border-left:4px solid #16a34a;padding:10px 16px;background:#f0fdf4}
+  </style>
+</head>
+<body>
+  <h1>微信文字聊天导出器</h1>
+  <p class="ok">当前生产版本支持 Windows 桌面微信 <strong>4.1.13.65</strong>，仅处理向导确认的当前一个账号，全部操作在本机完成。</p>
+  <h2>导出内容</h2>
+  <ul>
+    <li>全部可解析的单聊与群聊文字消息；</li>
+    <li>保留会话、发送者、带时区时间、正文和消息 ID；</li>
+    <li>生成 CSV、JSON、离线 HTML 和校验清单。</li>
+  </ul>
+  <h2>使用</h2>
+  <ol>
+    <li>登录微信 4.1.13.65，启动 <code>D:\WeChatTextExporter\WeChatTextExporter.exe</code>。</li>
+    <li>扫描并确认当前账号的数据目录。</li>
+    <li>按提示退出微信；检测完成后创建只读快照。</li>
+    <li>等待解析、导出和校验完成，在报告页打开输出目录。</li>
+  </ol>
+  <p>默认快照与导出数据位于 <code>D:\WeChatTextExporter</code> 下。程序不上传聊天内容，也不修改微信原始数据库。</p>
+</body>
+</html>

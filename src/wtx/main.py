@@ -32,7 +32,7 @@ class _DemoJob:
         self.last_delivery = request.export_root / "demo-fixture"
         self.last_snapshot = request.snapshot_root
         at = datetime(2024, 1, 1, tzinfo=timezone(timedelta(hours=8)))
-        return ExportSummary("4.1.13.63", "synthetic-demo", 1, 1, 3,
+        return ExportSummary("4.1.13.65", "synthetic-demo", 1, 1, 3,
                              at, at + timedelta(seconds=2), successful_shards=("demo.db",))
 
 
@@ -43,7 +43,7 @@ def run_demo_fixture() -> int:
     controller.state.next()
     account = Path("synthetic-demo-account")
     controller.state.on_inspection(DiscoveryResult(
-        Path("Weixin.exe"), "4.1.13.63", 0, account.name,
+        Path("Weixin.exe"), "4.1.13.65", 0, account.name,
         account, account / "db_storage",
     ))
     controller.start()
@@ -64,9 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.demo_fixture:
         return run_demo_fixture()
-    # Default ExportJob has no real-machine-validated schema profile. Its
-    # PROFILE_UNVALIDATED gate remains active until Task 16 supplies evidence.
-    WizardWindow(WizardController(ExportJob())).run()
+    WizardWindow(WizardController(ExportJob.for_wechat_411365())).run()
     return 0
 
 

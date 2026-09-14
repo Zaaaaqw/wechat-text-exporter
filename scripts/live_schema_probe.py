@@ -9,19 +9,20 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 from threading import Event
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import time
 
-from wtx.access import Wechat411363AccessProvider, _sqlcipher_first_page_verifier
+from wtx.access import provider_for
 from wtx.access_windows import WindowsReadableRegionSource
 from wtx.discovery import DiscoveryResult
 from wtx.discovery_sources import validate_account_root
 from wtx.discovery_windows import WindowsProcessSource
 from wtx.snapshot import SnapshotService
-from wtx.sqlcipher import Wechat411363Adapter, decode_database
+from wtx.sqlcipher import Wechat411365Adapter, decode_database
 
 
 TARGET_VERSION = "4.1.13.65"
@@ -73,11 +74,13 @@ def _wait_for_exit() -> None:
 def _shape(path: Path) -> dict:
     uri = path.resolve(strict=True).as_uri() + "?mode=ro&immutable=1"
     connection = sqlite3.connect(uri, uri=True)
+    connection.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
     try:
         tables = connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
         ).fetchall()
         profiles = defaultdict(set)
+        unreadable_tables = 0
         for (name,) in tables:
             if re.fullmatch(r"Msg_[0-9A-Fa-f]+", name):
                 category = "Msg_<hash>"
@@ -85,31 +88,50 @@ def _shape(path: Path) -> dict:
                 category = name.casefold()
             else:
                 category = "other"
-            columns = tuple(
-                row[1] for row in connection.execute(
-                    "PRAGMA table_info(\"" + name.replace('"', '""') + "\")"
+            try:
+                columns = tuple(
+                    row[1] for row in connection.execute(
+                        "PRAGMA table_info(\"" + name.replace('"', '""') + "\")"
+                    )
                 )
-            )
+            except sqlite3.OperationalError:
+                unreadable_tables += 1
+                continue
+            if {"room_id", "member_id"}.issubset(set(columns)):
+                category = "group_member"
             profiles[category].add(columns)
-        return {
+        result = {
             category: [list(columns) for columns in sorted(shapes)]
             for category, shapes in sorted(profiles.items())
         }
+        result["metadata_unreadable_table_count"] = unreadable_tables
+        return result
     finally:
         connection.close()
+
+
+def _schema_fingerprint(path: Path) -> str:
+    uri = path.resolve(strict=True).as_uri() + "?mode=ro&immutable=1"
+    with sqlite3.connect(uri, uri=True) as connection:
+        connection.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
+        rows = connection.execute(
+            "SELECT type, name, tbl_name, COALESCE(sql, '') "
+            "FROM sqlite_master ORDER BY type, name, tbl_name, sql"
+        ).fetchall()
+    canonical = json.dumps(rows, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def main() -> int:
     source = WindowsReadableRegionSource()
     discovery = _current_discovery(source)
-    process = source.open_process(discovery.pid, 0x0010 | 0x0400)
     material = None
     try:
-        # Diagnostic use of the observed 4.1.13.63 WCDB memory layout; this
-        # does not change the production version gate or assert schema support.
-        material = Wechat411363AccessProvider(
-            source, _sqlcipher_first_page_verifier
-        )._collect_process(discovery, Event(), process)
+        # Use the exact 4.1.13.65 adapter. Its page check must authenticate
+        # every database before a snapshot may be created.
+        material = provider_for(
+            discovery.version, region_source=source
+        ).collect(discovery, Event())
         expected = len(tuple(discovery.db_storage.rglob("*.db")))
         verified = len(material.by_relative_path)
         print("ACCESS_VERIFIED=" + str(verified), flush=True)
@@ -121,43 +143,78 @@ def main() -> int:
         if material.outcome.value != "ready" or verified != expected:
             print("ACCESS_NOT_COMPLETE", flush=True)
             return 2
-        print("ACCESS_READY_CLOSE_WECHAT", flush=True)
-        process.close()
-        _wait_for_exit()
-        print("WECHAT_EXIT_CONFIRMED", flush=True)
-        snapshot = SnapshotService().create(
-            discovery, SNAPSHOT_ROOT, Event()
-        )
+        if (SNAPSHOT_ROOT / "snapshot.json").is_file():
+            snapshot = SnapshotService().create(
+                discovery, SNAPSHOT_ROOT, Event()
+            )
+            print("EXISTING_SNAPSHOT_REUSED", flush=True)
+        else:
+            print("ACCESS_READY_CLOSE_WECHAT", flush=True)
+            _wait_for_exit()
+            print("WECHAT_EXIT_CONFIRMED", flush=True)
+            snapshot = SnapshotService().create(
+                discovery, SNAPSHOT_ROOT, Event()
+            )
         print("SNAPSHOT_FILES=" + str(len(snapshot.files)), flush=True)
         database_names = sorted(
             path.relative_to(snapshot.root).as_posix()
             for path in snapshot.files if path.suffix.casefold() == ".db"
         )
-        selected = []
+        selected = {}
         for role in ("contact", "message"):
             candidates = [name for name in database_names if name.startswith(role + "/")]
             if not candidates:
                 raise RuntimeError("ROLE_DATABASE_MISSING")
-            selected.append((role, candidates[0]))
-        metadata = {"application_version": TARGET_VERSION, "roles": {}}
-        for role, relative in selected:
-            encrypted = snapshot.root / relative
-            decoded = encrypted.parent / ".decoded" / encrypted.name
-            key_name = "db_storage/" + relative
-            secret = material.by_relative_path.get(key_name)
-            if secret is None:
-                raise RuntimeError("ROLE_KEY_MISSING")
-            with secret:
-                key = secret.reveal()
+            selected[role] = candidates
+        metadata = {
+            "application_version": TARGET_VERSION,
+            "schema_source": "authenticated snapshot with SQLite-valid WAL prefix",
+            "roles": {},
+        }
+        for role, relatives in selected.items():
+            fingerprints = []
+            profiles = []
+            print("DECODE_ATTEMPT=" + role, flush=True)
+            for database_index, relative in enumerate(relatives, start=1):
+                encrypted = snapshot.root / relative
+                decoded = encrypted.parent / ".decoded" / encrypted.name
+                key_name = "db_storage/" + relative
+                secret = material.by_relative_path.get(key_name)
+                if secret is None:
+                    raise RuntimeError("ROLE_KEY_MISSING")
                 try:
-                    decode_database(
-                        encrypted, decoded, key,
-                        Wechat411363Adapter.parameters, Event(),
+                    with secret:
+                        key = secret.reveal()
+                        try:
+                            decode_database(
+                                encrypted, decoded, key,
+                                Wechat411365Adapter.parameters, Event(),
+                            )
+                        finally:
+                            del key
+                    print(
+                        "DECODED_DATABASE=" + role + ":" + str(database_index),
+                        flush=True,
                     )
+                    fingerprints.append(_schema_fingerprint(decoded))
+                    print(
+                        "FINGERPRINTED_DATABASE=" + role + ":" + str(database_index),
+                        flush=True,
+                    )
+                    profiles.append(_shape(decoded))
                 finally:
-                    del key
-            metadata["roles"][role] = _shape(decoded)
-            print("DECODED_ROLE=" + role, flush=True)
+                    decoded.unlink(missing_ok=True)
+            unique_profiles = {
+                json.dumps(profile, sort_keys=True): profile for profile in profiles
+            }
+            metadata["roles"][role] = {
+                "database_count": len(relatives),
+                "schema_fingerprints": sorted(fingerprints),
+                "schema_profiles": [
+                    unique_profiles[key] for key in sorted(unique_profiles)
+                ],
+            }
+            print("DECODED_ROLE=" + role + ":" + str(len(relatives)), flush=True)
         VALIDATION_ROOT.mkdir(parents=True, exist_ok=True)
         evidence = VALIDATION_ROOT / "schema-shapes-411365.json"
         evidence.write_text(
@@ -168,11 +225,16 @@ def main() -> int:
         return 0
     except Exception as error:
         print("PROBE_ERROR=" + type(error).__name__, flush=True)
+        print("PROBE_CODE=" + str(getattr(error, "code", "UNKNOWN")), flush=True)
+        print("PROBE_DETAIL=" + str(getattr(error, "detail", "")), flush=True)
+        print(
+            "PROBE_SQLITE_CODE=" + str(getattr(error, "sqlite_errorname", "")),
+            flush=True,
+        )
         return 3
     finally:
         if material is not None:
             material.clear()
-        process.close()
 
 
 if __name__ == "__main__":

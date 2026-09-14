@@ -239,9 +239,19 @@ def _load_contacts(path: Path, profile: TableAdapter) -> Iterator[Contact]:
 
 
 def _load_group_members(path: Path, profile: TableAdapter) -> Iterator[GroupMember]:
-    expected = ("group_id", "member_id", "display_name")
-    _require_logical_columns(profile, expected)
-    for group_id, member_id, display_name in _rows(path, profile):
+    expected_without_display_name = ("group_id", "member_id")
+    expected_with_display_name = (*expected_without_display_name, "display_name")
+    if profile.logical_columns not in {
+        expected_without_display_name,
+        expected_with_display_name,
+    }:
+        raise AdapterProfileError(
+            "group_members profile must map logical columns "
+            "('group_id', 'member_id') with optional trailing 'display_name'"
+        )
+    for row in _rows(path, profile):
+        group_id, member_id = row[:2]
+        display_name = row[2] if len(row) == 3 else ""
         if not _text(group_id, "group_id").strip().endswith("@chatroom"):
             continue
         if not _text(member_id, "member_id").strip():

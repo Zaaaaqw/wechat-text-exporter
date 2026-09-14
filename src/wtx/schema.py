@@ -71,6 +71,7 @@ class TableAdapter:
 
     role: DatabaseRole
     columns: Tuple[Tuple[str, str], ...]
+    table_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -84,6 +85,8 @@ class TableAdapter:
             raise AdapterProfileError("logical column names must be unique")
         if len({item.casefold() for item in physical}) != len(physical):
             raise AdapterProfileError("physical column names must be unique")
+        if self.table_name is not None:
+            _validate_identifier(self.table_name)
 
     @property
     def required_columns(self) -> frozenset[str]:
@@ -253,6 +256,58 @@ class Wechat411365Adapter(Wechat411363Adapter):
     """Separate 4.1.13.65 schema profile, initially fail-closed."""
 
     version: str = field(default="4.1.13.65", init=False)
+    message_semantics_verified: bool = False
+
+    @classmethod
+    def observed_metadata_profile(cls) -> "Wechat411365Adapter":
+        """Map only columns confirmed by 4.1.13.65 schema metadata.
+
+        This intentionally has no message semantics. In particular, Msg_<hash>
+        does not expose a conversation identifier or a content subtype, and
+        Name2Id's relationship to those tables needs separate validation.
+        """
+
+        return cls(
+            tables=(
+                TableAdapter(
+                    DatabaseRole.CONTACTS,
+                    (
+                        ("stable_id", "username"),
+                        ("nickname", "nick_name"),
+                        ("remark", "remark"),
+                        ("alias", "alias"),
+                        ("deleted", "delete_flag"),
+                    ),
+                    table_name="contact",
+                ),
+                TableAdapter(
+                    DatabaseRole.GROUP_MEMBERS,
+                    (("group_id", "room_id"), ("member_id", "member_id")),
+                ),
+                TableAdapter(
+                    DatabaseRole.MESSAGES,
+                    (
+                        ("message_id", "local_id"),
+                        ("stored_sender_id", "real_sender_id"),
+                        ("sent_at", "create_time"),
+                        ("message_type", "local_type"),
+                        ("message_content", "message_content"),
+                        ("compress_content", "compress_content"),
+                    ),
+                ),
+            ),
+        )
+
+    @classmethod
+    def validated_profile(cls) -> "Wechat411365Adapter":
+        """Return the profile backed by the recorded .65 machine evidence."""
+
+        observed = cls.observed_metadata_profile()
+        return cls(
+            tables=observed.tables,
+            real_database_verified=True,
+            message_semantics_verified=True,
+        )
 
 
 def _database_uri(path: Path) -> str:
@@ -292,7 +347,11 @@ def select_table(
     matches = tuple(
         shape
         for shape in shapes
-        if required.issubset({column.casefold() for column in shape.columns})
+        if (
+            (profile.table_name is None or
+             shape.table_name.casefold() == profile.table_name.casefold())
+            and required.issubset({column.casefold() for column in shape.columns})
+        )
     )
     if not matches:
         raise MissingSchemaError(

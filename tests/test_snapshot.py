@@ -493,3 +493,20 @@ def test_tasklist_timeout_has_stable_process_diagnostic(monkeypatch) -> None:
         snapshot._default_process_names()
     assert raised.value.code == "PROCESS_CHECK_FAILED"
     assert seen["timeout"] <= 5
+
+
+def test_tasklist_denial_falls_back_to_toolhelp(monkeypatch) -> None:
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        pytest.skip("Windows process enumeration")
+
+    monkeypatch.setattr(
+        snapshot_module.subprocess, "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, "", "denied"),
+    )
+    monkeypatch.setattr(
+        snapshot_module, "_toolhelp_process_names", lambda: ("Weixin.exe",)
+    )
+    assert snapshot_module._default_process_names() == ("Weixin.exe",)

@@ -13,7 +13,12 @@ from wtx.contacts import (
     OversizedFieldError,
     load_contact_directory,
 )
-from wtx.schema import DatabaseRole, TableAdapter, Wechat411363Adapter
+from wtx.schema import (
+    DatabaseRole,
+    TableAdapter,
+    Wechat411363Adapter,
+    Wechat411365Adapter,
+)
 
 
 CONTACT_PROFILE = TableAdapter(
@@ -262,3 +267,93 @@ def test_rejects_empty_stable_identifiers() -> None:
         Contact(" ")
     with pytest.raises(ValueError):
         GroupMember("room@chatroom", "")
+
+
+def test_411365_loads_exact_contact_fields_and_two_column_group_members(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "decoded-411365.db"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        """
+        CREATE TABLE contact (
+            username TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            alias TEXT,
+            delete_flag INTEGER
+        );
+        CREATE TABLE contact_decoy (
+            username TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            alias TEXT,
+            delete_flag INTEGER
+        );
+        CREATE TABLE room_member (room_id TEXT, member_id TEXT);
+        """
+    )
+    connection.executemany(
+        "INSERT INTO contact VALUES (?, ?, ?, ?, ?)",
+        [
+            ("member-a", "Global Nick", "Global Remark", "global-alias", 0),
+            ("group@chatroom", "Group Name", "", "", 0),
+        ],
+    )
+    connection.execute(
+        "INSERT INTO contact_decoy VALUES (?, ?, ?, ?, ?)",
+        ("decoy", "Wrong", "", "", 0),
+    )
+    connection.executemany(
+        "INSERT INTO room_member VALUES (?, ?)",
+        [
+            ("group@chatroom", "member-a"),
+            ("group@chatroom", "unknown-member"),
+            ("group@chatroom", "member-a"),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+    adapter = Wechat411365Adapter(
+        (
+            TableAdapter(
+                DatabaseRole.CONTACTS,
+                (
+                    ("stable_id", "username"),
+                    ("nickname", "nick_name"),
+                    ("remark", "remark"),
+                    ("alias", "alias"),
+                    ("deleted", "delete_flag"),
+                ),
+                table_name="contact",
+            ),
+            TableAdapter(
+                DatabaseRole.GROUP_MEMBERS,
+                (("group_id", "room_id"), ("member_id", "member_id")),
+                table_name="room_member",
+            ),
+        )
+    )
+
+    directory = load_contact_directory(
+        {
+            DatabaseRole.CONTACTS: database,
+            DatabaseRole.GROUP_MEMBERS: database,
+        },
+        adapter,
+    )
+
+    assert [contact.stable_id for contact in directory.contacts] == [
+        "group@chatroom",
+        "member-a",
+    ]
+    assert directory.group_members == (
+        GroupMember("group@chatroom", "member-a", ""),
+        GroupMember("group@chatroom", "unknown-member", ""),
+    )
+    assert directory.display_name("member-a", "group@chatroom") == "Global Remark"
+    assert (
+        directory.display_name("unknown-member", "group@chatroom")
+        == "unknown-member"
+    )

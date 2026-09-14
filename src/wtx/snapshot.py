@@ -1,6 +1,7 @@
 """Create and verify source-preserving database snapshots."""
 
 import csv
+import ctypes
 import hashlib
 import json
 import os
@@ -407,6 +408,41 @@ def _default_process_names() -> Tuple[str, ...]:
         )
     except subprocess.TimeoutExpired:
         raise SnapshotError("PROCESS_CHECK_FAILED") from None
+    except OSError:
+        return _toolhelp_process_names()
     if completed.returncode != 0:
-        raise SnapshotError("PROCESS_CHECK_FAILED")
+        return _toolhelp_process_names()
     return tuple(row[0] for row in csv.reader(completed.stdout.splitlines()) if row)
+
+
+def _toolhelp_process_names() -> Tuple[str, ...]:
+    """Read process names without tasklist when the command is unavailable."""
+
+    from .discovery_windows import (
+        PROCESSENTRY32W, TH32CS_SNAPPROCESS, _configure_kernel32,
+        _is_valid_handle,
+    )
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _configure_kernel32(kernel32)
+        handle = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not _is_valid_handle(handle):
+            raise SnapshotError("PROCESS_CHECK_FAILED")
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            if not kernel32.Process32FirstW(handle, ctypes.byref(entry)):
+                raise SnapshotError("PROCESS_CHECK_FAILED")
+            names = []
+            while True:
+                names.append(entry.szExeFile)
+                if not kernel32.Process32NextW(handle, ctypes.byref(entry)):
+                    break
+            return tuple(names)
+        finally:
+            kernel32.CloseHandle(handle)
+    except SnapshotError:
+        raise
+    except (OSError, AttributeError, TypeError, ValueError):
+        raise SnapshotError("PROCESS_CHECK_FAILED") from None

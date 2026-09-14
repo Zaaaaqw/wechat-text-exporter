@@ -787,6 +787,10 @@ git commit -m "build: package offline exporter for D drive"
 
 ## Task 16: Validate against WeChat 4.1.13.63 and finish the branch
 
+> **2026-09-14 执行修订：** 用户确认实际运行文件版本为 4.1.13.65，
+> 并批准增加其独立验证与支持。因此本任务的实机阶段以 4.1.13.65
+> 验收文档、适配器和发行入口完成；4.1.13.63 验收模板继续保持未认领。
+
 **Files:**
 - Create: `docs/validation/4.1.13.63-acceptance.md`
 - Create in release output: `test-summary.txt`

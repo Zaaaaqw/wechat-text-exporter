@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 
@@ -8,12 +9,16 @@ import zstandard
 
 from wtx.contacts import Contact, ContactDirectory, GroupMember
 from wtx.domain import ConversationType
-from wtx.messages import MAX_DECOMPRESSED_BYTES, iter_text_messages
+from wtx.messages import (
+    MAX_DECOMPRESSED_BYTES, MessageRowError, _content_411365,
+    _record_411365, _sender_prefix_411365, iter_text_messages,
+)
 from wtx.schema import (
     DatabaseRole,
     TableAdapter,
     Wechat411363Adapter,
     Wechat411363MessageAdapter,
+    Wechat411365Adapter,
 )
 
 
@@ -46,10 +51,14 @@ CONTACTS = ContactDirectory.build(
     (
         Contact("alice", "艾丽丝"),
         Contact("bob", "鲍勃"),
+        Contact("bob_user", "鲍勃"),
         Contact("room@chatroom", "项目群"),
         Contact("self", "我"),
     ),
-    (GroupMember("room@chatroom", "bob", "群内小鲍"),),
+    (
+        GroupMember("room@chatroom", "bob", "群内小鲍"),
+        GroupMember("room@chatroom", "bob_user", "群内小鲍"),
+    ),
 )
 
 
@@ -90,6 +99,251 @@ def _row(
         direction,
         content,
     )
+
+
+def _make_411365_shard(
+    path: Path,
+    conversations: list[tuple[int, str]],
+    tables: dict[str, list[tuple[object, ...]]],
+) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE Name2Id (user_name TEXT NOT NULL)")
+        connection.executemany(
+            "INSERT INTO Name2Id(rowid, user_name) VALUES (?, ?)", conversations
+        )
+        for conversation_id, rows in tables.items():
+            digest = hashlib.md5(conversation_id.encode("utf-8")).hexdigest()
+            table = f"Msg_{digest}"
+            connection.execute(
+                f'CREATE TABLE "{table}" ('
+                "local_id INTEGER, local_type INTEGER, real_sender_id INTEGER, "
+                "create_time INTEGER, message_content BLOB, compress_content BLOB)"
+            )
+            connection.executemany(
+                f'INSERT INTO "{table}" VALUES (?, ?, ?, ?, ?, ?)', rows
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_411365_resolves_conversations_text_senders_and_timestamps(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "message_0.db"
+    compressed = zstandard.ZstdCompressor().compress("bob_user:\n压缩正文".encode())
+    message_compressed = zstandard.ZstdCompressor().compress(
+        "message_content 压缩正文".encode()
+    )
+    gbk_compressed = zstandard.ZstdCompressor().compress("GBK 正文".encode("gbk"))
+    _make_411365_shard(
+        shard,
+        [(7, "alice"), (8, "bob_user"), (9, "room@chatroom"), (99, " ")],
+        {
+            "alice": [
+                (1, 1, 7, 1_700_000_000, "直接消息", None),
+                (2, 3, 7, 1_700_000_001, "图片", None),
+                (6, 1, 7, 1_700_000_005, message_compressed, None),
+                (7, 1, 7, 1_700_000_006, gbk_compressed, None),
+            ],
+            "room@chatroom": [
+                (3, 1, 7, 1_700_000_002_000, "bob_user:\n前缀优先", None),
+                (4, 0x10001, 8, 1_700_000_003, "旧正文", compressed),
+                (5, 1, 8, 1_700_000_004, "无前缀回退", None),
+            ],
+        },
+    )
+
+    result = iter_text_messages(
+        [shard], CONTACTS, Wechat411365Adapter.observed_metadata_profile()
+    )
+    records = list(result.messages)
+
+    assert len({record.message_id for record in records}) == 6
+    assert all(record.message_id.startswith("w65:") for record in records)
+    by_content = {record.content: record for record in records}
+    assert by_content["直接消息"].conversation_id == "alice"
+    assert by_content["直接消息"].sender_id == "alice"
+    assert by_content["直接消息"].conversation_type is ConversationType.DIRECT
+    assert by_content["message_content 压缩正文"].content == "message_content 压缩正文"
+    assert by_content["GBK 正文"].content == "GBK 正文"
+    assert (by_content["前缀优先"].sender_id, by_content["前缀优先"].content) == (
+        "bob_user",
+        "前缀优先",
+    )
+    assert (by_content["压缩正文"].sender_id, by_content["压缩正文"].content) == (
+        "bob_user",
+        "压缩正文",
+    )
+    assert (by_content["无前缀回退"].sender_id, by_content["无前缀回退"].content) == (
+        "bob_user",
+        "无前缀回退",
+    )
+    assert by_content["前缀优先"].conversation_id == "room@chatroom"
+    assert by_content["前缀优先"].conversation_type is ConversationType.GROUP
+    assert int(by_content["前缀优先"].sent_at.timestamp()) == 1_700_000_002
+    assert result.diagnostics == []
+    assert result.successful_shards == ["message_0.db"]
+
+
+def test_411365_namespaces_table_local_ids_before_global_normalization(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "message_0.db"
+    _make_411365_shard(
+        shard,
+        [(1, "alice"), (2, "room@chatroom")],
+        {
+            "alice": [(1, 1, 1, 1_700_000_000, "direct", None)],
+            "room@chatroom": [(1, 1, 1, 1_700_000_001, "alice:\ngroup", None)],
+        },
+    )
+
+    records = list(
+        iter_text_messages(
+            [shard], CONTACTS, Wechat411365Adapter.observed_metadata_profile()
+        ).messages
+    )
+
+    assert {record.content for record in records} == {"direct", "group"}
+    assert len({record.message_id for record in records}) == 2
+    assert all(record.message_id.startswith("w65:") for record in records)
+
+
+def test_411365_invalid_compressed_value_falls_back_to_message_content(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "message_0.db"
+    _make_411365_shard(
+        shard,
+        [(1, "alice")],
+        {"alice": [(1, 1, 1, 1_700_000_000, "保留正文", b"not-zstd")]},
+    )
+
+    result = iter_text_messages(
+        [shard], CONTACTS, Wechat411365Adapter.observed_metadata_profile()
+    )
+
+    assert [(record.sender_id, record.content) for record in result.messages] == [
+        ("alice", "保留正文")
+    ]
+    assert result.diagnostics == []
+
+
+def test_411365_does_not_treat_plain_title_as_sender_prefix(tmp_path: Path) -> None:
+    shard = tmp_path / "message_0.db"
+    _make_411365_shard(
+        shard,
+        [(1, "alice")],
+        {"alice": [(1, 1, 1, 1_700_000_000, "标题:\n正文", None)]},
+    )
+
+    records = list(
+        iter_text_messages(
+            [shard], CONTACTS, Wechat411365Adapter.observed_metadata_profile()
+        ).messages
+    )
+
+    assert [(record.sender_id, record.content) for record in records] == [
+        ("alice", "标题:\n正文")
+    ]
+
+
+def test_411365_requires_prefix_sender_to_exist_in_name2id(tmp_path: Path) -> None:
+    shard = tmp_path / "message_0.db"
+    _make_411365_shard(
+        shard,
+        [(1, "alice"), (2, "room@chatroom")],
+        {
+            "alice": [(1, 1, 1, 1_700_000_000, "note:\nbody", None)],
+            "room@chatroom": [
+                (2, 1, 1, 1_700_000_001, "title:\ngroup body", None)
+            ],
+        },
+    )
+
+    records = list(
+        iter_text_messages(
+            [shard], CONTACTS, Wechat411365Adapter.observed_metadata_profile()
+        ).messages
+    )
+
+    assert {(record.sender_id, record.content) for record in records} == {
+        ("alice", "note:\nbody"),
+        ("alice", "title:\ngroup body"),
+    }
+
+
+def test_411365_content_fallbacks_and_invalid_rows_are_bounded() -> None:
+    damaged = b"\x28\xb5\x2f\xfdbroken"
+    assert _content_411365("fallback", damaged) == "fallback"
+    assert _content_411365(damaged, None) is None
+    assert _content_411365(None, b"plain compressed column") == (
+        "plain compressed column"
+    )
+    assert _content_411365(None, None) is None
+    assert _sender_prefix_411365("plain body") == (None, "plain body")
+    assert _record_411365(
+        (1, 1, 1_700_000_000, 1, "alice:\n", None),
+        "room@chatroom", {1: "alice"}, CONTACTS,
+    ) is None
+    assert _record_411365(
+        (1, 1, 1_700_000_000, 3, "image", None),
+        "alice", {1: "alice"}, CONTACTS,
+    ) is None
+    assert _record_411365(
+        (1, 1, 1_700_000_000, 1, None, None),
+        "alice", {1: "alice"}, CONTACTS,
+    ) is None
+    with pytest.raises(MessageRowError) as invalid_type:
+        _record_411365(
+            (1, 1, 1_700_000_000, "bad", "body", None),
+            "alice", {1: "alice"}, CONTACTS,
+        )
+    assert invalid_type.value.detail == "INVALID_MESSAGE_TYPE"
+    with pytest.raises(MessageRowError) as missing_sender:
+        _record_411365(
+            (1, "bad", 1_700_000_000, 1, "body", None),
+            "alice", {}, CONTACTS,
+        )
+    assert missing_sender.value.detail == "MISSING_SENDER"
+
+
+def test_411365_unmapped_table_is_diagnostic_not_a_guessed_conversation(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "message_0.db"
+    _make_411365_shard(
+        shard, [(1, "alice")],
+        {"bob_user": [(1, 1, 1, 1_700_000_000, "body", None)]},
+    )
+    result = iter_text_messages(
+        [shard], CONTACTS, Wechat411365Adapter.observed_metadata_profile()
+    )
+    assert list(result.messages) == []
+    assert [(item.code, item.detail) for item in result.diagnostics] == [
+        ("TABLE_UNMAPPED", "CONVERSATION_MAPPING_MISSING")
+    ]
+
+
+def test_411365_empty_name_mapping_fails_the_shard_closed(tmp_path: Path) -> None:
+    shard = tmp_path / "message_0.db"
+    connection = sqlite3.connect(shard)
+    digest = hashlib.md5(b"alice").hexdigest()
+    connection.execute("CREATE TABLE Name2Id (user_name TEXT NOT NULL)")
+    connection.execute(
+        f'CREATE TABLE "Msg_{digest}" ('
+        "local_id INTEGER, local_type INTEGER, real_sender_id INTEGER, "
+        "create_time INTEGER, message_content BLOB, compress_content BLOB)"
+    )
+    connection.commit()
+    connection.close()
+    result = iter_text_messages(
+        [shard], CONTACTS, Wechat411365Adapter.observed_metadata_profile()
+    )
+    assert list(result.messages) == []
+    assert result.diagnostics[0].code == "SCHEMA_UNSUPPORTED"
 
 
 def test_parses_all_message_tables_and_skips_invalid_rows_and_corrupt_shard(

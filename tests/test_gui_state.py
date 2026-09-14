@@ -19,7 +19,7 @@ from wtx.main import main
 
 def _inspected(state: WizardState, account_root: Path) -> None:
     state.on_inspection(DiscoveryResult(
-        Path("Weixin.exe"), "4.1.13.63", 7, "fixture-account",
+        Path("Weixin.exe"), "4.1.13.65", 7, "fixture-account",
         account_root, account_root / "db_storage",
     ))
 
@@ -32,7 +32,7 @@ def test_gui_accepts_411365_discovery_without_collapsing_version_label(tmp_path)
     ))
     assert state.environment_ok
     assert state.detected_version == "4.1.13.65"
-    assert "4.1.13.63、4.1.13.65" in state.render_text()
+    assert "目标版本：4.1.13.65" in state.render_text()
 
 
 def test_step_order_buttons_and_manual_directory(tmp_path: Path) -> None:
@@ -193,7 +193,7 @@ def test_background_inspection_gates_start_and_masks_account(tmp_path: Path) -> 
 
     account = tmp_path / "account"
     account.mkdir()
-    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.63", 7,
+    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.65", 7,
                              "private-account-id", account, account / "db_storage")
     controller = WizardController(object(), tmp_path, inspector=lambda _: result)
     controller.state.next()
@@ -205,7 +205,7 @@ def test_background_inspection_gates_start_and_masks_account(tmp_path: Path) -> 
     controller.drain_events()
     assert controller.state.can_start
     assert "private-account-id" not in controller.state.render_text()
-    assert "4.1.13.63" in controller.state.render_text()
+    assert "4.1.13.65" in controller.state.render_text()
 
 
 def test_close_during_wait_for_exit_releases_worker(tmp_path: Path) -> None:
@@ -239,7 +239,7 @@ def test_close_during_wait_for_exit_releases_worker(tmp_path: Path) -> None:
 
 def test_preflight_identity_is_bound_to_export_request(tmp_path: Path) -> None:
     account = tmp_path / "account"
-    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.63", 7,
+    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.65", 7,
                              "private-id", account, account / "db_storage")
     controller = WizardController(object(), tmp_path, inspector=lambda _: result)
     controller.scan()
@@ -276,7 +276,7 @@ def test_late_inspection_cannot_restore_invalid_reselection(tmp_path: Path) -> N
         (account / "db_storage" / role).mkdir(parents=True)
     entered = Event()
     release = Event()
-    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.63", 7,
+    result = DiscoveryResult(Path("Weixin.exe"), "4.1.13.65", 7,
                              "account", account, account / "db_storage")
 
     def inspect(_):
@@ -366,7 +366,7 @@ def test_rescan_discards_previous_account_snapshot(tmp_path: Path) -> None:
     snapshot.mkdir()
     (snapshot / "snapshot.json").write_text("{}", encoding="utf-8")
     controller = WizardController(object(), tmp_path, inspector=lambda _: DiscoveryResult(
-        Path("Weixin.exe"), "4.1.13.63", 7, "new-account",
+        Path("Weixin.exe"), "4.1.13.65", 7, "new-account",
         tmp_path / "new-account", tmp_path / "new-account" / "db_storage"))
     controller.state.next()
     _inspected(controller.state, tmp_path)

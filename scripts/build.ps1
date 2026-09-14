@@ -9,6 +9,7 @@ $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 Set-Location -LiteralPath $project
 $venv = Join-Path $project ".venv-build"
 $venvPython = Join-Path $venv "Scripts\python.exe"
+$dataDirectories = @("work", "snapshots", "exports", "logs")
 . (Join-Path $PSScriptRoot "drive_policy.ps1")
 
 function Assert-NativeSuccess([string]$Step) {
@@ -20,7 +21,10 @@ function Get-ReleaseEntries([string]$Directory) {
     $sumFile = Join-Path $Directory "SHA256SUMS.txt"
     $canonicalSumFile = Join-Path $Directory "checksums.sha256"
     @(Get-ChildItem -LiteralPath $Directory -File -Recurse | Where-Object {
-        $_.FullName -ine $sumFile -and $_.FullName -ine $canonicalSumFile
+        $relative = $_.FullName.Substring($prefix.Length).Replace('\', '/')
+        $top = $relative.Split('/')[0]
+        $_.FullName -ine $sumFile -and $_.FullName -ine $canonicalSumFile -and
+            $dataDirectories -notcontains $top
     } | ForEach-Object {
         [pscustomobject]@{
             Path = $_.FullName.Substring($prefix.Length).Replace('\', '/')
@@ -71,6 +75,7 @@ function Install-Release([string]$Release) {
     $failed = "D:\WeChatTextExporter.failed-$suffix"
     $oldMoved = $false
     $newMoved = $false
+    $migratedData = [System.Collections.Generic.List[string]]::new()
     try {
         $null = Assert-InstallPath $stage $volume
         $null = Assert-InstallPath $backup $volume
@@ -89,8 +94,30 @@ function Install-Release([string]$Release) {
         Move-Item -LiteralPath $stage -Destination $target -ErrorAction Stop
         $newMoved = $true
         $null = Assert-InstallPath $target $volume
+        if ($oldMoved) {
+            foreach ($name in $dataDirectories) {
+                $oldData = Join-Path $backup $name
+                $newData = Join-Path $target $name
+                if (Test-Path -LiteralPath $oldData) {
+                    if (Test-Path -LiteralPath $newData) {
+                        throw "release unexpectedly contains mutable data: $name"
+                    }
+                    Move-Item -LiteralPath $oldData -Destination $newData -ErrorAction Stop
+                    $migratedData.Add($name)
+                }
+            }
+        }
         Assert-ReleaseHashes $target
     } catch {
+        if ($oldMoved -and $newMoved) {
+            foreach ($name in $migratedData) {
+                $newData = Join-Path $target $name
+                $oldData = Join-Path $backup $name
+                if (Test-Path -LiteralPath $newData) {
+                    Move-Item -LiteralPath $newData -Destination $oldData -ErrorAction SilentlyContinue
+                }
+            }
+        }
         if ($newMoved -and (Test-Path -LiteralPath $target)) {
             $null = Assert-InstallPath $target $volume
             Move-Item -LiteralPath $target -Destination $failed -ErrorAction Stop
@@ -157,6 +184,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $release "WeChatTextExporter.exe") -
     throw "release executable is missing"
 }
 Copy-Item -LiteralPath (Join-Path $project "README.md") -Destination $release -ErrorAction Stop
+Copy-Item -LiteralPath (Join-Path $project "README.html") -Destination $release -ErrorAction Stop
 Copy-Item -LiteralPath (Join-Path $project "THIRD_PARTY_NOTICES.txt") -Destination $release -ErrorAction Stop
 Copy-Item -LiteralPath (Join-Path $project "requirements-build.txt") -Destination $release -ErrorAction Stop
 $sourceRequirements = (Get-FileHash -LiteralPath (Join-Path $project "requirements-build.txt") -Algorithm SHA256).Hash
@@ -211,7 +239,8 @@ Copy-Item -LiteralPath $pythonLicense -Destination `
           (Join-Path $licenseDirectory "python-3.9.0-LICENSE.txt") -ErrorAction Stop
 & $venvPython (Join-Path $project "scripts\release_evidence.py") `
     --release $release --junit $junitPath --coverage $coveragePath `
-    --application-version "4.1.13.65" --coverage-threshold 85
+    --application-version "4.1.13.65" --coverage-threshold 85 `
+    --acceptance-report (Join-Path $project "docs\validation\4.1.13.65-acceptance.md")
 Assert-NativeSuccess "write release evidence"
 Assert-ReleaseHashes $release
 Write-Output "BUILT: $release"

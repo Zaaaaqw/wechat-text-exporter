@@ -5,11 +5,13 @@ import sqlite3
 import pytest
 
 from wtx.schema import (
+    AdapterProfileError,
     AmbiguousSchemaError,
     DatabaseRole,
     TableAdapter,
     TableShape,
     Wechat411363Adapter,
+    Wechat411365Adapter,
     open_readonly_database,
     probe_tables,
     select_table,
@@ -127,3 +129,67 @@ def test_readonly_connection_replaces_invalid_utf8_text(tmp_path: Path) -> None:
 
     with open_readonly_database(database) as readonly:
         assert readonly.execute("SELECT value FROM sample").fetchone()[0] == "\ufffd"
+
+
+def test_411365_observed_profile_maps_only_metadata_confirmed_fields() -> None:
+    adapter = Wechat411365Adapter.observed_metadata_profile()
+
+    assert adapter.version == "4.1.13.65"
+    assert adapter.real_database_verified is False
+    assert adapter.message is None
+    assert adapter.table(DatabaseRole.CONTACTS).columns == (
+        ("stable_id", "username"),
+        ("nickname", "nick_name"),
+        ("remark", "remark"),
+        ("alias", "alias"),
+        ("deleted", "delete_flag"),
+    )
+    assert adapter.table(DatabaseRole.MESSAGES).columns == (
+        ("message_id", "local_id"),
+        ("stored_sender_id", "real_sender_id"),
+        ("sent_at", "create_time"),
+        ("message_type", "local_type"),
+        ("message_content", "message_content"),
+        ("compress_content", "compress_content"),
+    )
+
+    assert adapter.table(DatabaseRole.GROUP_MEMBERS).columns == (
+        ("group_id", "room_id"),
+        ("member_id", "member_id"),
+    )
+
+
+def test_411365_contact_profile_selects_exact_contact_table() -> None:
+    profile = Wechat411365Adapter.observed_metadata_profile().table(
+        DatabaseRole.CONTACTS
+    )
+    columns = (
+        "id", "username", "alias", "delete_flag", "remark", "nick_name"
+    )
+    shapes = (
+        TableShape("contact", columns),
+        TableShape("contact_shadow", columns),
+    )
+
+    assert select_table(shapes, profile).table_name == "contact"
+
+
+def test_411365_message_metadata_remains_fail_closed() -> None:
+    adapter = Wechat411365Adapter.observed_metadata_profile()
+    profile = adapter.table(DatabaseRole.MESSAGES)
+
+    assert "conversation_id" not in profile.logical_columns
+    assert "message_subtype" not in profile.logical_columns
+    assert "direction" not in profile.logical_columns
+    assert adapter.message_content_mode(1, 0) is None
+    assert adapter.message_direction(0) is None
+
+
+def test_411365_validated_profile_has_separate_evidence_flags() -> None:
+    observed = Wechat411365Adapter.observed_metadata_profile()
+    validated = Wechat411365Adapter.validated_profile()
+    assert observed.real_database_verified is False
+    assert observed.message_semantics_verified is False
+    assert validated.tables == observed.tables
+    assert validated.real_database_verified is True
+    assert validated.message_semantics_verified is True

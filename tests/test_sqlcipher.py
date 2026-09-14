@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +22,8 @@ from wtx.sqlcipher import (
     Wechat411363Adapter,
     decode_database,
     verify_first_page,
+    _WAL_CHECKSUM_ORDERS,
+    _wal_checksum,
 )
 
 
@@ -323,6 +326,50 @@ def test_existing_invalid_wal_is_never_silently_ignored(
 
     assert caught.value.code == expected
     assert not target.exists()
+
+
+def test_explicit_main_database_only_decode_keeps_default_wal_strict(
+    tmp_path: Path,
+) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path)
+    wal = source.with_name(source.name + "-wal")
+    raw = bytearray(wal.read_bytes())
+    raw[40] ^= 1
+    wal.write_bytes(raw)
+    target = tmp_path / "decoded.db"
+
+    decode_database(
+        source, target, keys[source.name], Wechat411363Adapter.parameters,
+        Event(), merge_wal=False,
+    )
+    assert target.exists()
+    with pytest.raises(DecodeError) as caught:
+        decode_database(
+            source, tmp_path / "default.db", keys[source.name],
+            Wechat411363Adapter.parameters, Event(),
+        )
+    assert caught.value.code == "WAL_SALT_MISMATCH"
+
+
+def test_reset_wal_with_stale_preallocated_frames_uses_empty_valid_prefix(
+    tmp_path: Path,
+) -> None:
+    source, keys = create_encrypted_wal_fixture(tmp_path)
+    wal = source.with_name(source.name + "-wal")
+    raw = bytearray(wal.read_bytes())
+    raw[16] ^= 1  # New-generation header salt; frames are old generation.
+    magic = struct.unpack(">I", raw[:4])[0]
+    order = _WAL_CHECKSUM_ORDERS[magic]
+    raw[24:32] = struct.pack(">II", *_wal_checksum(raw[:24], (0, 0), order))
+    wal.write_bytes(raw)
+
+    target = tmp_path / "decoded.db"
+    decode_database(
+        source, target, keys[source.name], Wechat411363Adapter.parameters, Event()
+    )
+
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 def test_valid_uncommitted_wal_tail_is_ignored(tmp_path: Path) -> None:

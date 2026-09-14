@@ -25,9 +25,12 @@ from wtx.schema import (
     Wechat411363MessageAdapter, Wechat411365Adapter,
     Wechat411365MessageAdapter,
 )
-from wtx.snapshot import SnapshotService
+from wtx.snapshot import SnapshotResult, SnapshotService
 from wtx.sqlcipher import Wechat411363Adapter as CipherAdapter
-from wtx.export_job import ExportJob, ExportJobError, ExportRequest, ProgressStatus
+from wtx.export_job import (
+    ExportJob, ExportJobError, ExportRequest, ProgressStatus,
+    classify_411365_snapshot_roles,
+)
 
 
 def _adapter() -> Wechat411363Adapter:
@@ -212,6 +215,109 @@ def test_411365_requires_matching_schema_version_and_separate_profile(tmp_path: 
     summary = job.run(request, lambda _: None, Event())
     assert summary.application_version == "4.1.13.65"
     assert job.last_delivery is not None
+
+
+def test_411365_snapshot_roles_classify_text_shards_without_auxiliary_databases(
+    tmp_path: Path,
+) -> None:
+    names = {
+        "contact/contact.db": "0" * 64,
+        "contact/contact_fts.db": "0" * 64,
+        **{f"message/message_{index}.db": "0" * 64 for index in range(7)},
+        **{f"message/biz_message_{index}.db": "0" * 64 for index in range(5)},
+        "message/message_fts.db": "0" * 64,
+        "message/message_resource.db": "0" * 64,
+        "message/media_0.db": "0" * 64,
+        "session/session.db": "0" * 64,
+        "message/message-00.db-wal": "0" * 64,
+        "message/nested/message_0.db": "0" * 64,
+    }
+    snapshot = SnapshotResult(tmp_path, (), names)
+    roles = classify_411365_snapshot_roles(snapshot)
+    assert roles[DatabaseRole.CONTACTS] == ("contact/contact.db",)
+    assert roles[DatabaseRole.GROUP_MEMBERS] == roles[DatabaseRole.CONTACTS]
+    assert len(roles[DatabaseRole.MESSAGES]) == 12
+    assert all(name.startswith("message/") for name in roles[DatabaseRole.MESSAGES])
+    assert "message/message_fts.db" not in roles[DatabaseRole.MESSAGES]
+    assert "message/nested/message_0.db" not in roles[DatabaseRole.MESSAGES]
+    assert "session/session.db" not in {
+        name for role_names in roles.values() for name in role_names
+    }
+
+
+def test_411365_production_wiring_fails_closed_without_acceptance_evidence(
+    tmp_path: Path,
+) -> None:
+    _, request, provider, _, discovery = _fixture(tmp_path)
+    job = ExportJob.for_wechat_411365(
+        discover=lambda _request: replace(discovery, version="4.1.13.65"),
+        access_provider=provider,
+        validation_report=tmp_path / "missing-acceptance.md",
+    )
+    with pytest.raises(ExportJobError) as raised:
+        job.run(request, lambda _: None, Event())
+    assert raised.value.code == "PROFILE_UNVALIDATED"
+    assert provider.materials == []
+
+
+def test_411365_production_wiring_uses_validated_profile_and_report() -> None:
+    job = ExportJob.for_wechat_411365()
+
+    job._require_profile()
+    assert job._schema_adapter is not None
+    assert job._schema_adapter.real_database_verified
+    assert job._schema_adapter.message_semantics_verified
+
+
+def test_dynamic_roles_accept_unrelated_snapshot_database_and_merge_contacts(
+    tmp_path: Path,
+) -> None:
+    account = tmp_path / "account"
+    storage = account / "db_storage"
+    for family in ("contact", "message", "session"):
+        (storage / family).mkdir(parents=True)
+    _encrypted_database(
+        storage / "contact" / "a.db", messages=False,
+        people_rows=[("alice", "艾丽丝", "", "", 0)], member_rows=[],
+    )
+    _encrypted_database(
+        storage / "contact" / "b.db", messages=False,
+        people_rows=[("alice", "", "跨库备注", "", 0), ("bob", "鲍勃", "", "", 0)],
+        member_rows=[("room@chatroom", "bob", "跨库群昵称")],
+    )
+    _encrypted_database(
+        storage / "message" / "message_0.db", contacts=False, group_members=False,
+    )
+    _encrypted_database(
+        storage / "session" / "aux.db", messages=False, contacts=False,
+        group_members=False,
+    )
+    relatives = (
+        "db_storage/contact/a.db", "db_storage/contact/b.db",
+        "db_storage/message/message_0.db", "db_storage/session/aux.db",
+    )
+    discovery = DiscoveryResult(
+        Path("Weixin.exe"), "4.1.13.63", 123, "account", account, storage,
+    )
+    job = ExportJob(
+        discover=lambda _request: discovery,
+        access_provider=Provider(relatives),
+        snapshot_service=SnapshotService(process_names=lambda: ()),
+        schema_adapter=_adapter(), cipher_parameters=CipherAdapter.parameters,
+        database_role_resolver=classify_411365_snapshot_roles,
+        synthetic_fixture=True,
+    )
+    request = ExportRequest(
+        tmp_path / "work", tmp_path / "snapshot", tmp_path / "exports",
+    )
+    summary = job.run(request, lambda _: None, Event())
+    assert summary.total_message_count == 3
+    assert summary.successful_shards == ("message_0.db",)
+    assert job.last_delivery is not None
+    rows = json.loads((job.last_delivery / "messages.json").read_text("utf-8"))["messages"]
+    assert rows[0]["sender_name"] == "跨库备注"
+    assert rows[1]["sender_name"] == "跨库群昵称"
+    assert not (request.snapshot_root / "session" / ".decoded" / "aux.db").exists()
 
 
 @pytest.mark.parametrize("destination", ("working_root", "snapshot_root", "export_root"))
@@ -499,7 +605,10 @@ def test_gui_bound_account_switch_stops_real_job(tmp_path: Path) -> None:
     job._discover = lambda _: replace(discovery, account_id="other-account",
                                       account_root=other_root,
                                       db_storage=other_root / "db_storage")
-    controller = WizardController(job, tmp_path / "output", inspector=lambda _: discovery)
+    inspected = replace(discovery, version="4.1.13.65")
+    controller = WizardController(
+        job, tmp_path / "output", inspector=lambda _: inspected
+    )
     controller.scan()
     assert controller.worker is not None
     controller.worker.join(timeout=3)

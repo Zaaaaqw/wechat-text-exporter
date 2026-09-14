@@ -10,6 +10,8 @@ import sqlite3
 import subprocess
 import sys
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT = ROOT / "scripts" / "metadata_preflight.py"
@@ -48,12 +50,19 @@ def test_acceptance_template_is_unclaimed_and_aggregate_only() -> None:
         assert forbidden not in text.casefold()
 
 
-def test_411365_acceptance_records_only_verified_access_progress() -> None:
+def test_411365_acceptance_records_full_verified_production_evidence() -> None:
     text = ACCEPTANCE_65.read_text("utf-8")
     assert "31 of 31 database first pages authenticated" in text
-    assert "- production_profile: `UNVALIDATED`" in text
-    assert "- schema: `NOT_RUN`" in text
-    assert "- messages: `NOT_RUN`" in text
+    assert "- production_profile: verified" in text
+    assert "- cipher: pass" in text
+    assert "- schema: pass" in text
+    assert "- snapshot: `PASS" in text
+    assert "unresolved senders: `0`" in text
+    assert "- messages: pass" in text
+    assert "- text_message_count: `309595`" in text
+    assert "- successful_shards: `12`" in text
+    assert "- failed_shards: `0`" in text
+    assert "- delivery_manifest_verification: `PASS`" in text
     for forbidden in ("account_id", "account_root", "message_body", "raw_key"):
         assert forbidden not in text.casefold()
 
@@ -76,6 +85,9 @@ def test_411365_metadata_and_release_version_are_accepted(tmp_path: Path) -> Non
         coverage_threshold=85,
     )
     assert "application_version=4.1.13.65" in (
+        release / "test-summary.txt"
+    ).read_text("utf-8")
+    assert "production_profile=VERIFIED" in (
         release / "test-summary.txt"
     ).read_text("utf-8")
 
@@ -190,6 +202,32 @@ def test_release_evidence_fails_for_unsuccessful_or_low_coverage(tmp_path: Path)
             pass
         else:
             raise AssertionError("invalid verification evidence was accepted")
+
+
+def test_411365_release_evidence_requires_profile_markers(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / "app.exe").write_bytes(b"fixture")
+    junit = tmp_path / "junit.xml"
+    junit.write_text(
+        '<testsuite tests="1" failures="0" errors="0" skipped="0"/>',
+        encoding="utf-8",
+    )
+    coverage = tmp_path / "coverage.xml"
+    coverage.write_text('<coverage line-rate="0.9"/>', encoding="utf-8")
+    incomplete = tmp_path / "acceptance.md"
+    incomplete.write_text("- production_profile: verified\n", encoding="utf-8")
+    module = _load(EVIDENCE, "release_evidence_profile_gate")
+
+    with pytest.raises(ValueError, match="acceptance evidence is incomplete"):
+        module.write_release_evidence(
+            release,
+            junit,
+            coverage,
+            application_version="4.1.13.65",
+            coverage_threshold=85,
+            acceptance_report=incomplete,
+        )
 
 
 def test_build_invokes_evidence_after_checks_and_verifies_release() -> None:

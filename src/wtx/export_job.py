@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 from threading import Event
@@ -36,9 +37,15 @@ from .pipeline import (
     InputIdentity, MessagePipeline, NormalizedIndex, PipelineCancelled,
     PipelineError, PipelinePhase, _atomic_json,
 )
-from .schema import DatabaseRole, MissingSchemaError, SchemaError, Wechat411363Adapter
+from .schema import (
+    DatabaseRole, MissingSchemaError, SchemaError, Wechat411363Adapter,
+    Wechat411365Adapter,
+)
 from .snapshot import SnapshotError, SnapshotResult, SnapshotService
-from .sqlcipher import CipherParameters, DecodeError, Wechat411363Adapter as CipherAdapter, decode_database
+from .sqlcipher import (
+    CipherParameters, DecodeError, Wechat411363Adapter as CipherAdapter,
+    Wechat411365Adapter as Cipher411365Adapter, decode_database,
+)
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,55 @@ def _safe_relative_database(value: str) -> Path:
     return path
 
 
+DatabaseRoleResolver = Callable[
+    [SnapshotResult], Mapping[DatabaseRole, Sequence[str]]
+]
+
+
+def classify_411365_snapshot_roles(
+    snapshot: SnapshotResult,
+) -> Mapping[DatabaseRole, Sequence[str]]:
+    """Classify the version's sharded databases by their snapshot directory.
+
+    The contact shards contain both the contact and group-member tables. Other
+    database families are deliberately left out of decoding but remain covered
+    by the snapshot manifest.
+    """
+
+    databases = sorted(
+        (
+            Path(name).as_posix()
+            for name in snapshot.source_hashes
+            if name.casefold().endswith(".db")
+        ),
+        key=str.casefold,
+    )
+    contacts = tuple(
+        name for name in databases
+        if (
+            len(Path(name).parts) == 2
+            and Path(name).parts[0].casefold() == "contact"
+            and "fts" not in Path(name).stem.casefold()
+        )
+    )
+    messages = tuple(
+        name for name in databases
+        if (
+            len(Path(name).parts) == 2
+            and Path(name).parts[0].casefold() == "message"
+            and re.fullmatch(
+                r"(?:biz_)?message_\d+\.db", Path(name).name,
+                flags=re.IGNORECASE,
+            )
+        )
+    )
+    return {
+        DatabaseRole.CONTACTS: contacts,
+        DatabaseRole.GROUP_MEMBERS: contacts,
+        DatabaseRole.MESSAGES: messages,
+    }
+
+
 def _paths_overlap(first: Path, second: Path) -> bool:
     left, right = os.path.normcase(str(first)), os.path.normcase(str(second))
     try:
@@ -118,6 +174,7 @@ class ExportJob:
         schema_adapter: Wechat411363Adapter | None = None,
         cipher_parameters: CipherParameters | None = None,
         database_roles: Mapping[DatabaseRole, Sequence[str]] | None = None,
+        database_role_resolver: DatabaseRoleResolver | None = None,
         decoder: Callable[[Path, Path, bytes, CipherParameters, Event], None] = decode_database,
         synthetic_fixture: bool = False,
         validation_report: Path | None = None,
@@ -127,10 +184,10 @@ class ExportJob:
         self._snapshot_service = snapshot_service or SnapshotService()
         self._schema_adapter = schema_adapter
         self._cipher_parameters = cipher_parameters or CipherAdapter.parameters
-        self._database_roles = {
-            role: tuple(_safe_relative_database(name).as_posix() for name in names)
-            for role, names in (database_roles or {}).items()
-        }
+        if database_roles is not None and database_role_resolver is not None:
+            raise ValueError("database roles and resolver are mutually exclusive")
+        self._database_roles = self._normalize_database_roles(database_roles or {})
+        self._database_role_resolver = database_role_resolver
         self._decoder = decoder
         self.synthetic_fixture = synthetic_fixture
         self._validation_report = validation_report
@@ -138,6 +195,17 @@ class ExportJob:
         self.last_snapshot: Path | None = None
         self.last_diagnostics: tuple[ShardDiagnostic, ...] = ()
         self.last_cleanup_failures: tuple[str, ...] = ()
+
+    @classmethod
+    def for_wechat_411365(cls, **kwargs) -> "ExportJob":
+        """Build the machine-validated .65 production wiring."""
+
+        return cls(
+            schema_adapter=Wechat411365Adapter.validated_profile(),
+            cipher_parameters=Cipher411365Adapter.parameters,
+            database_role_resolver=classify_411365_snapshot_roles,
+            **kwargs,
+        )
 
     def run(
         self,
@@ -197,7 +265,10 @@ class ExportJob:
             snapshot_destination = self._snapshot_destination(request.snapshot_root, discovery.db_storage, cancel)
             self._validate_destinations(replace(request, snapshot_root=snapshot_destination), account_root)
             snapshot = self._snapshot_service.create(discovery, snapshot_destination, cancel)
-            self._check_snapshot_mapping(snapshot)
+            dynamic_roles = self._database_role_resolver is not None
+            if dynamic_roles:
+                self._database_roles = self._resolve_database_roles(snapshot)
+            self._check_snapshot_mapping(snapshot, require_all=not dynamic_roles)
             self.last_snapshot = snapshot.root
             self._emit(progress, PipelinePhase.SNAPSHOT_READY)
             self._check_cancel(cancel)
@@ -345,12 +416,23 @@ class ExportJob:
 
     def _require_profile(self) -> None:
         adapter = self._schema_adapter
-        if adapter is None or adapter.message is None or not self._database_roles:
+        is_411365 = isinstance(adapter, Wechat411365Adapter)
+        if (
+            adapter is None or (adapter.message is None and not is_411365)
+            or (not self._database_roles and self._database_role_resolver is None)
+        ):
             raise ExportJobError("PROFILE_UNVALIDATED")
         if not self.synthetic_fixture:
-            report = self._validation_report or (
+            source_report = (
                 Path(__file__).resolve().parents[2]
                 / "docs" / "validation" / (adapter.version + "-acceptance.md")
+            )
+            bundled_report = (
+                Path(__file__).resolve().parent
+                / "resources" / (adapter.version + "-acceptance.md")
+            )
+            report = self._validation_report or (
+                source_report if source_report.is_file() else bundled_report
             )
             try:
                 evidence = report.read_text("utf-8")
@@ -365,17 +447,67 @@ class ExportJob:
             }
             if not (
                 adapter.real_database_verified
-                and adapter.message.real_database_verified
+                and (
+                    adapter.message.real_database_verified
+                    if adapter.message is not None
+                    else bool(
+                        is_411365 and adapter.message_semantics_verified
+                    )
+                )
                 and markers.issubset(lines)
             ):
                 raise ExportJobError("PROFILE_UNVALIDATED")
-        if DatabaseRole.MESSAGES not in self._database_roles or not self._database_roles[DatabaseRole.MESSAGES]:
+        if (
+            self._database_role_resolver is None
+            and (
+                DatabaseRole.MESSAGES not in self._database_roles
+                or not self._database_roles[DatabaseRole.MESSAGES]
+            )
+        ):
             raise ExportJobError("PROFILE_UNVALIDATED")
 
-    def _check_snapshot_mapping(self, snapshot: SnapshotResult) -> None:
+    @staticmethod
+    def _normalize_database_roles(
+        database_roles: Mapping[DatabaseRole, Sequence[str]],
+    ) -> dict[DatabaseRole, tuple[str, ...]]:
+        try:
+            normalized = {
+                role: tuple(_safe_relative_database(name).as_posix() for name in names)
+                for role, names in database_roles.items()
+            }
+        except (AttributeError, TypeError, ValueError):
+            raise ExportJobError("DATABASE_ROLE_INVALID") from None
+        if any(not isinstance(role, DatabaseRole) for role in normalized):
+            raise ExportJobError("DATABASE_ROLE_INVALID")
+        return normalized
+
+    def _resolve_database_roles(
+        self, snapshot: SnapshotResult,
+    ) -> dict[DatabaseRole, tuple[str, ...]]:
+        resolver = self._database_role_resolver
+        if resolver is None:
+            return dict(self._database_roles)
+        try:
+            roles = self._normalize_database_roles(resolver(snapshot))
+        except ExportJobError:
+            raise
+        except Exception:
+            raise ExportJobError("DATABASE_ROLE_INVALID") from None
+        if not roles.get(DatabaseRole.MESSAGES):
+            raise ExportJobError("DATABASE_ROLE_INCOMPLETE")
+        return roles
+
+    def _check_snapshot_mapping(
+        self, snapshot: SnapshotResult, *, require_all: bool = True,
+    ) -> None:
         databases = [name.casefold() for name in snapshot.source_hashes if name.casefold().endswith(".db")]
         mapped = [name.casefold() for values in self._database_roles.values() for name in values]
-        if set(databases) != set(mapped) or len(databases) != len(set(databases)):
+        if (
+            not mapped
+            or not set(mapped).issubset(databases)
+            or (require_all and set(databases) != set(mapped))
+            or len(databases) != len(set(databases))
+        ):
             raise ExportJobError("DATABASE_ROLE_INCOMPLETE")
 
     @staticmethod

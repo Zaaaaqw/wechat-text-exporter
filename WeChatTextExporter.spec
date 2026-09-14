@@ -6,12 +6,16 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve()
 MANIFEST = ROOT / "src" / "wtx" / "resources" / "app.manifest"
+ACCEPTANCE = ROOT / "docs" / "validation" / "4.1.13.65-acceptance.md"
 
 a = Analysis(
     [str(ROOT / "scripts" / "entrypoint.py")],
     pathex=[str(ROOT / "src")],
     binaries=[],
-    datas=[(str(MANIFEST), "wtx/resources")],
+    datas=[
+        (str(MANIFEST), "wtx/resources"),
+        (str(ACCEPTANCE), "wtx/resources"),
+    ],
     hiddenimports=["tkinter", "tkinter.ttk", "tkinter.filedialog", "tkinter.messagebox"],
     hookspath=[],
     hooksconfig={},

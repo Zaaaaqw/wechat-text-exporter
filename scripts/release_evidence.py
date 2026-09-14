@@ -13,6 +13,12 @@ import xml.etree.ElementTree as ET
 
 CHECKSUM_FILES = frozenset(("checksums.sha256", "SHA256SUMS.txt"))
 SUPPORTED_VERSIONS = frozenset(("4.1.13.63", "4.1.13.65"))
+PROFILE_MARKERS = frozenset((
+    "- production_profile: verified",
+    "- cipher: pass",
+    "- schema: pass",
+    "- messages: pass",
+))
 
 
 def _integer(root: ET.Element, name: str) -> int:
@@ -75,6 +81,7 @@ def write_release_evidence(
     *,
     application_version: str,
     coverage_threshold: int,
+    acceptance_report: Path | None = None,
 ) -> None:
     release = Path(release).resolve(strict=True)
     junit_root = ET.parse(junit).getroot()
@@ -93,10 +100,23 @@ def write_release_evidence(
         or coverage_percent < coverage_threshold
     ):
         raise ValueError("verification did not pass")
+    profile = "UNVALIDATED"
+    if application_version == "4.1.13.65":
+        report = acceptance_report or (
+            Path(__file__).resolve().parents[1]
+            / "docs" / "validation" / "4.1.13.65-acceptance.md"
+        )
+        try:
+            lines = {line.strip() for line in report.read_text("utf-8").splitlines()}
+        except (OSError, UnicodeError):
+            raise ValueError("acceptance evidence is missing") from None
+        if not PROFILE_MARKERS.issubset(lines):
+            raise ValueError("acceptance evidence is incomplete")
+        profile = "VERIFIED"
     summary = "\n".join((
         "WeChat Text Exporter automated verification",
         f"application_version={application_version}",
-        "production_profile=UNVALIDATED",
+        "production_profile=" + profile,
         "automated_tests=PASS",
         f"tests_passed={passed}",
         f"tests_skipped={skipped}",
@@ -117,11 +137,13 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--coverage", type=Path, required=True)
     parser.add_argument("--application-version", required=True)
     parser.add_argument("--coverage-threshold", type=int, default=85)
+    parser.add_argument("--acceptance-report", type=Path)
     args = parser.parse_args(argv)
     write_release_evidence(
         args.release, args.junit, args.coverage,
         application_version=args.application_version,
         coverage_threshold=args.coverage_threshold,
+        acceptance_report=args.acceptance_report,
     )
     return 0
 

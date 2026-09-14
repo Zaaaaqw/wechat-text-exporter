@@ -203,7 +203,7 @@ def test_411365_selects_distinct_access_profile_and_preserves_version_gate(tmp_p
     )
     assert isinstance(selected, Wechat411365AccessProvider)
     assert selected.version == "4.1.13.65"
-    assert selected.adapter_version == "wechat-4.1.13.65-v1"
+    assert selected.adapter_version == "wechat-4.1.13.65-v3"
     with pytest.raises(UnsupportedVersionError):
         selected.collect(_discovery(tmp_path), Event())
 
@@ -223,7 +223,7 @@ def test_411365_material_is_labeled_with_its_own_access_profile(tmp_path):
     material = provider.collect(discovery, Event())
     try:
         assert material.outcome is AccessOutcome.READY
-        assert material.adapter_version == "wechat-4.1.13.65-v1"
+        assert material.adapter_version == "wechat-4.1.13.65-v3"
         assert tuple(material.by_relative_path) == ("db_storage/message/MSG0.db",)
     finally:
         material.clear()

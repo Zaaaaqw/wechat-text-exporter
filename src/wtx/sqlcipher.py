@@ -139,8 +139,10 @@ def decode_database(
     secret: bytes,
     params: CipherParameters,
     cancel: Event,
+    *,
+    merge_wal: bool = True,
 ) -> None:
-    """Decode one authenticated snapshot database and validate the SQLite copy."""
+    """Decode one authenticated database; WAL merging is on by default."""
 
     temporary = None
     hmac_key = None
@@ -174,15 +176,16 @@ def decode_database(
                     )
                     page_number += 1
                     page = input_stream.read(params.page_size)
-                _merge_wal(
-                    source_path,
-                    output_stream,
-                    secret,
-                    salt,
-                    hmac_key,
-                    params,
-                    cancel,
-                )
+                if merge_wal:
+                    _merge_wal(
+                        source_path,
+                        output_stream,
+                        secret,
+                        salt,
+                        hmac_key,
+                        params,
+                        cancel,
+                    )
                 output_stream.flush()
                 os.fsync(output_stream.fileno())
         _check_cancel(cancel)
@@ -267,16 +270,26 @@ def _merge_wal(
                         raise DecodeError("WAL_TRUNCATED")
                     break
                 page_number, commit_size = struct.unpack(">II", frame_header[:8])
-                if frame_header[8:16] != wal_salt:
+                salt_matches = frame_header[8:16] == wal_salt
+                next_checksum = _wal_checksum(
+                    frame_header[:8] + page, checksum, checksum_order
+                )
+                checksum_matches = next_checksum == struct.unpack(
+                    ">II", frame_header[16:24]
+                )
+                # A reset WAL can retain preallocated bytes from its previous
+                # generation. SQLite recovery treats an invalid first frame as
+                # an empty valid prefix. Requiring both independent checks to
+                # fail avoids hiding a one-field corruption.
+                if frame_index == 1 and not salt_matches and not checksum_matches:
+                    return
+                if not salt_matches:
                     if valid_frames == 0:
                         raise DecodeError(
                             "WAL_SALT_MISMATCH", "frame={}".format(frame_index)
                         )
                     break
-                next_checksum = _wal_checksum(
-                    frame_header[:8] + page, checksum, checksum_order
-                )
-                if next_checksum != struct.unpack(">II", frame_header[16:24]):
+                if not checksum_matches:
                     if valid_frames == 0:
                         raise DecodeError(
                             "WAL_CHECKSUM_FAILED", "frame={}".format(frame_index)
@@ -390,7 +403,9 @@ def _decrypt_page(
 
 
 def _integrity_ok(path: Path, cancel: Event) -> bool:
-    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    connection = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True
+    )
     try:
         connection.set_progress_handler(lambda: 1 if cancel.is_set() else 0, 1000)
         rows = connection.execute("PRAGMA integrity_check").fetchall()
