@@ -872,6 +872,65 @@ def test_windows_reader_reads_checks_liveness_and_closes_once():
     assert api.closed == [api.handle]
 
 
+def test_windows_reader_reports_only_aggregate_telemetry():
+    page = 0x1000
+    api = FakeAccessKernel32(
+        {0: (access_windows.MEM_COMMIT, access_windows.PAGE_READONLY, page)}
+    )
+    source = access_windows.WindowsReadableRegionSource(api)
+    process = source.open_process(41363, ALLOWED_PROCESS_ACCESS)
+
+    assert tuple(process.readable_regions()) == (ReadableRegion(0, page),)
+    assert process.read(0, 9) == b"synthetic"
+    process.close()
+
+    assert source.telemetry() == {
+        "candidate_processes": 0,
+        "open_attempts": 1,
+        "opened_processes": 1,
+        "open_failures": 0,
+        "readable_regions": 1,
+        "virtual_query_failures": 0,
+        "read_attempts": 1,
+        "read_successes": 1,
+        "read_failures": 0,
+    }
+
+
+def test_unreadable_region_is_skipped_and_later_region_is_verified(tmp_path):
+    discovery = _discovery(tmp_path)
+    database = discovery.db_storage / "message" / "message_0.db"
+    secret = b"r" * 32
+    database.write_bytes(_page(secret, b"message"))
+    record = _record(database, secret)
+
+    class PartlyUnreadableProcess(SyntheticReadableProcess):
+        def readable_regions(self):
+            return (
+                ReadableRegion(0x10000, 64),
+                ReadableRegion(0x20000, len(record)),
+            )
+
+        def read(self, address, size):
+            if address < 0x20000:
+                raise access_windows.Win32ProcessError("ReadProcessMemory", 998)
+            offset = address - 0x20000
+            return record[offset : offset + size]
+
+    source = SyntheticReadableRegionSource(())
+    source.process = PartlyUnreadableProcess(())
+
+    material = _provider(source).collect(discovery, Event())
+
+    assert material.outcome is AccessOutcome.READY
+    assert tuple(material.by_relative_path) == (
+        "db_storage/message/message_0.db",
+    )
+    assert "REGION_READ_FAILED" in {
+        item.code for item in material.diagnostics
+    }
+
+
 def test_scans_are_chunked_and_stop_at_the_byte_budget(tmp_path):
     source = SyntheticReadableRegionSource((b"x" * 1000,))
 

@@ -39,12 +39,14 @@ from .pipeline import (
 )
 from .schema import (
     DatabaseRole, MissingSchemaError, SchemaError, Wechat411363Adapter,
-    Wechat411365Adapter,
+    Wechat411365Adapter, Wechat411156Adapter, Wechat411159Adapter,
 )
 from .snapshot import SnapshotError, SnapshotResult, SnapshotService
 from .sqlcipher import (
     CipherParameters, DecodeError, Wechat411363Adapter as CipherAdapter,
-    Wechat411365Adapter as Cipher411365Adapter, decode_database,
+    Wechat411365Adapter as Cipher411365Adapter,
+    Wechat411156Adapter as Cipher411156Adapter,
+    Wechat411159Adapter as Cipher411159Adapter, decode_database,
 )
 
 
@@ -178,6 +180,8 @@ class ExportJob:
         decoder: Callable[[Path, Path, bytes, CipherParameters, Event], None] = decode_database,
         synthetic_fixture: bool = False,
         validation_report: Path | None = None,
+        sealed_snapshot: SnapshotResult | None = None,
+        application_version: str | None = None,
     ) -> None:
         self._discover = discover or _default_discover
         self._access_provider = access_provider
@@ -191,6 +195,8 @@ class ExportJob:
         self._decoder = decoder
         self.synthetic_fixture = synthetic_fixture
         self._validation_report = validation_report
+        self._sealed_snapshot = sealed_snapshot
+        self._application_version = application_version
         self.last_delivery: Path | None = None
         self.last_snapshot: Path | None = None
         self.last_diagnostics: tuple[ShardDiagnostic, ...] = ()
@@ -203,6 +209,26 @@ class ExportJob:
         return cls(
             schema_adapter=Wechat411365Adapter.validated_profile(),
             cipher_parameters=Cipher411365Adapter.parameters,
+            database_role_resolver=classify_411365_snapshot_roles,
+            **kwargs,
+        )
+
+    @classmethod
+    def for_wechat_411159(cls, **kwargs) -> "ExportJob":
+        """Candidate wiring; production remains gated until independent PASS."""
+        return cls(
+            schema_adapter=Wechat411159Adapter.candidate_profile(),
+            cipher_parameters=Cipher411159Adapter.parameters,
+            database_role_resolver=classify_411365_snapshot_roles,
+            **kwargs,
+        )
+
+    @classmethod
+    def for_wechat_411156(cls, **kwargs) -> "ExportJob":
+        """Candidate .15.6 wiring; independent production evidence pending."""
+        return cls(
+            schema_adapter=Wechat411156Adapter.candidate_profile(),
+            cipher_parameters=Cipher411156Adapter.parameters,
             database_role_resolver=classify_411365_snapshot_roles,
             **kwargs,
         )
@@ -227,7 +253,8 @@ class ExportJob:
             self._require_profile()
             self._check_cancel(cancel)
             discovery = self._discover(request)
-            if discovery.version != self._schema_adapter.version or not discovery.account_id:
+            expected_version = self._application_version or self._schema_adapter.version
+            if discovery.version != expected_version or not discovery.account_id:
                 raise ExportJobError("UNSUPPORTED_VERSION")
             account_root = discovery.account_root.resolve()
             try:
@@ -262,9 +289,14 @@ class ExportJob:
             if request.wait_for_exit is not None:
                 request.wait_for_exit(cancel)
             self._validate_destinations(request, account_root)
-            snapshot_destination = self._snapshot_destination(request.snapshot_root, discovery.db_storage, cancel)
-            self._validate_destinations(replace(request, snapshot_root=snapshot_destination), account_root)
-            snapshot = self._snapshot_service.create(discovery, snapshot_destination, cancel)
+            if self._sealed_snapshot is None:
+                snapshot_destination = self._snapshot_destination(request.snapshot_root, discovery.db_storage, cancel)
+                self._validate_destinations(replace(request, snapshot_root=snapshot_destination), account_root)
+                snapshot = self._snapshot_service.create(discovery, snapshot_destination, cancel)
+            else:
+                snapshot = self._sealed_snapshot
+                if not SnapshotService.verify_snapshot_files(snapshot):
+                    raise ExportJobError("SNAPSHOT_INVALID")
             dynamic_roles = self._database_role_resolver is not None
             if dynamic_roles:
                 self._database_roles = self._resolve_database_roles(snapshot)
@@ -416,7 +448,9 @@ class ExportJob:
 
     def _require_profile(self) -> None:
         adapter = self._schema_adapter
-        is_411365 = isinstance(adapter, Wechat411365Adapter)
+        is_411365 = isinstance(adapter, (
+            Wechat411365Adapter, Wechat411156Adapter, Wechat411159Adapter,
+        ))
         if (
             adapter is None or (adapter.message is None and not is_411365)
             or (not self._database_roles and self._database_role_resolver is None)
@@ -791,7 +825,10 @@ class ExportJob:
         verification = verify_delivery(manifest, snapshot_root=snapshot.root)
         if not verification.ok:
             raise ExportJobError("VERIFICATION_FAILED")
-        if not SnapshotService.verify_source_unchanged(snapshot, discovery.db_storage):
+        if (self._sealed_snapshot is None
+                and not SnapshotService.verify_source_unchanged(
+                    snapshot, discovery.db_storage
+                )):
             raise ExportJobError("SOURCE_CHANGED")
         self._check_cancel(cancel)
 

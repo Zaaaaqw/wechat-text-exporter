@@ -17,7 +17,9 @@ from .discovery_sources import (
 
 
 SUPPORTED_WECHAT_VERSION = "4.1.13.63"
-SUPPORTED_WECHAT_VERSIONS = frozenset((SUPPORTED_WECHAT_VERSION, "4.1.13.65"))
+SUPPORTED_WECHAT_VERSIONS = frozenset((
+    SUPPORTED_WECHAT_VERSION, "4.1.13.65", "4.1.15.6", "4.1.15.9",
+))
 
 _ACCOUNT_HINT_OPTION = re.compile(
     r"(?:^|\s)(?:--?|/)(?:account(?:[-_]id)?|wxid|user[-_]id)"

@@ -38,6 +38,7 @@ class CipherParameters:
     plaintext_header_size: int
     hmac_salt_mask: int
     page_number_byteorder: str
+    allow_nonfirst_auth_mismatch_with_integrity_check: bool = False
 
     def __post_init__(self) -> None:
         positive = (
@@ -68,6 +69,10 @@ class CipherParameters:
             raise ValueError("HMAC salt mask must be one byte")
         if self.page_number_byteorder not in ("little", "big"):
             raise ValueError("unsupported page number byte order")
+        if not isinstance(
+            self.allow_nonfirst_auth_mismatch_with_integrity_check, bool
+        ):
+            raise ValueError("authentication mismatch policy must be boolean")
         try:
             digest_size = hashlib.new(self.hmac_algorithm).digest_size
         except (TypeError, ValueError) as error:
@@ -79,6 +84,31 @@ class CipherParameters:
             data_end - self.plaintext_header_size
         ) % AES.block_size:
             raise ValueError("all encrypted page payloads must be block aligned")
+
+
+class Wechat411159Adapter:
+    """Independent candidate parameters; authenticated live acceptance pending."""
+
+    version = "4.1.15.9"
+    parameters = CipherParameters(
+        page_size=4096, key_size=32, salt_size=16, iv_size=16, hmac_size=64,
+        reserve_size=80, hmac_kdf_iterations=2, hmac_algorithm="sha512",
+        plaintext_header_size=16, hmac_salt_mask=0x3A,
+        page_number_byteorder="little",
+    )
+
+
+class Wechat411156Adapter:
+    """Independent .15.6 candidate parameters; live authentication pending."""
+
+    version = "4.1.15.6"
+    parameters = CipherParameters(
+        page_size=4096, key_size=32, salt_size=16, iv_size=16, hmac_size=64,
+        reserve_size=80, hmac_kdf_iterations=2, hmac_algorithm="sha512",
+        plaintext_header_size=16, hmac_salt_mask=0x3A,
+        page_number_byteorder="little",
+        allow_nonfirst_auth_mismatch_with_integrity_check=True,
+    )
 
 
 class Wechat411363Adapter:
@@ -161,19 +191,40 @@ def decode_database(
             salt = first_page[: params.salt_size]
             hmac_key = _derive_hmac_key(secret, salt, params)
             with temporary.open("r+b") as output_stream:
+                physical_page_count = file_size // params.page_size
+                logical_page_count = physical_page_count
                 page_number = 1
                 page = first_page
                 while page:
                     _check_cancel(cancel)
                     if len(page) != params.page_size:
                         raise DecodeError("TRUNCATED_PAGE")
-                    if not _page_authenticates(page, page_number, hmac_key, params):
+                    authenticated = _page_authenticates(
+                        page, page_number, hmac_key, params
+                    )
+                    if not authenticated and (
+                        page_number == 1
+                        or not params.allow_nonfirst_auth_mismatch_with_integrity_check
+                    ):
                         raise DecodeError(
                             "AUTHENTICATION_FAILED", "page={}".format(page_number)
                         )
-                    output_stream.write(
-                        _decrypt_page(page, page_number, secret, params)
+                    decoded_page = _decrypt_page(
+                        page, page_number, secret, params
                     )
+                    if page_number == 1:
+                        if not decoded_page.startswith(SQLITE_HEADER):
+                            raise DecodeError("SQLITE_HEADER_INVALID")
+                        declared_pages = int.from_bytes(
+                            decoded_page[28:32], "big"
+                        )
+                        if declared_pages > physical_page_count:
+                            raise DecodeError("DATABASE_PAGE_COUNT_INVALID")
+                        if declared_pages > 0:
+                            logical_page_count = declared_pages
+                    output_stream.write(decoded_page)
+                    if page_number >= logical_page_count:
+                        break
                     page_number += 1
                     page = input_stream.read(params.page_size)
                 if merge_wal:

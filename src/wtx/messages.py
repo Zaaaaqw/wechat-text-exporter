@@ -479,16 +479,23 @@ def _record_411365(
 
 
 def _scoped_message_id_411365(
-    shard_name: str, table_name: str, local_id: str
+    shard_name: str, table_name: str, local_id: str,
+    application_version: str = "4.1.13.65",
 ) -> str:
     """Namespace a table-local .65 ID without exposing source coordinates."""
 
-    digest = hashlib.sha256(b"wtx-411365-message-id-v1\0")
+    namespaces = {
+        "4.1.13.65": (b"wtx-411365-message-id-v1\0", "w65:"),
+        "4.1.15.6": (b"wtx-411156-message-id-v1\0", "w156:"),
+        "4.1.15.9": (b"wtx-411159-message-id-v1\0", "w159:"),
+    }
+    seed, prefix = namespaces[application_version]
+    digest = hashlib.sha256(seed)
     for value in (shard_name.casefold(), table_name.casefold(), local_id):
         encoded = value.encode("utf-8")
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
-    return "w65:" + digest.hexdigest()
+    return prefix + digest.hexdigest()
 
 
 def _iter_411365_shard(
@@ -496,6 +503,7 @@ def _iter_411365_shard(
     contacts: ContactDirectory,
     profile: TableAdapter,
     diagnostics: list[ShardDiagnostic],
+    application_version: str = "4.1.13.65",
 ) -> Iterator[MessageRecord]:
     with closing(open_readonly_database(path)) as connection:
         sender_by_rowid, conversation_by_hash = _name2id_maps(connection)
@@ -571,6 +579,7 @@ def _iter_411365_shard(
                                         path.name,
                                         shape.table_name,
                                         record.message_id,
+                                        application_version,
                                     ),
                                 )
                             yield record
@@ -653,7 +662,7 @@ def iter_text_messages(
         try:
             profile = adapter.table(DatabaseRole.MESSAGES)
             is_411365 = (
-                adapter.version == "4.1.13.65"
+                adapter.version in ("4.1.13.65", "4.1.15.6", "4.1.15.9")
                 and profile.logical_columns == _LOGICAL_COLUMNS_411365
             )
             is_legacy_profile = (
@@ -673,7 +682,7 @@ def iter_text_messages(
             try:
                 if is_411365:
                     yield from _iter_411365_shard(
-                        path, contacts, profile, diagnostics
+                        path, contacts, profile, diagnostics, adapter.version
                     )
                 else:
                     yield from _iter_shard(

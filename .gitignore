@@ -12,9 +12,16 @@ build/
 dist/
 *.spec
 !WeChatTextExporter.spec
+!Export411156.spec
+!ExportUniversal.spec
+!Validation411156.spec
 .venv-build/
 .build-home/
+.build-home-universal/
 .build-evidence/
+.uv-cache/
+.verify-*/
+.verify-*-path.txt
 
 # Local snapshots and exported chat data
 snapshots/

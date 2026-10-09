@@ -6,6 +6,16 @@
 
 ## 范围与输出
 
+### 4.1.15.6 / 4.1.15.9 独立适配进度
+
+源码已新增精确版本 `4.1.15.6` 与 `4.1.15.9` 的独立候选访问/加密/schema
+profile，以及互不混用的 `w156:` / `w159:` 消息编号命名空间。新版生产检查仍保持
+`PROFILE_UNVALIDATED`：候选单测或旧版 PASS 报告不代表真实新版验收通过。
+当前安装包、默认 GUI 与 .65 既有证据保持不变。
+新版状态见 `docs/validation/4.1.15.6-acceptance.md` 与
+`docs/validation/4.1.15.9-acceptance.md`。
+执行真实验收前须明确确认当前账号数据目录；脚本不会按目录排序猜测账号。
+
 - 仅处理当前选中的一个微信账号；不扫描其他账号。支持当前账号下的所有可识别联系人、单聊与群聊，不抓取服务器历史消息。
 - 仅导出文字；图片、语音、视频、文件等不进入正文。
 - 每条消息的八个字段：`conversation_id`、`conversation_name`、`conversation_type`、`sender_id`、`sender_name`、`sent_at`、`content`、`message_id`。`sent_at` 含时区。

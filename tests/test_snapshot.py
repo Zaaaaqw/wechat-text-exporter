@@ -86,6 +86,30 @@ def test_refuses_before_creating_destination_while_wechat_is_alive(tmp_path, run
     assert not destination.exists()
 
 
+def test_public_process_gate_matches_snapshot_names():
+    assert _service(process_names=("unrelated.exe",)).wechat_running() is False
+    assert _service(process_names=("Weixin.exe",)).wechat_running() is True
+    assert _service(process_names=("WeChat.exe",)).wechat_running() is True
+
+
+def test_live_stable_snapshot_allows_running_process_and_verifies_files(tmp_path):
+    source = tmp_path / "db_storage"
+    _database_tree(source)
+    destination = tmp_path / "snapshot"
+
+    result = _service(process_names=("Weixin.exe",)).create(
+        _discovery(source),
+        destination,
+        Event(),
+        allow_wechat_running=True,
+    )
+
+    assert SnapshotService.verify_snapshot_files(result) is True
+    first = result.files[0]
+    first.write_bytes(first.read_bytes() + b"changed")
+    assert SnapshotService.verify_snapshot_files(result) is False
+
+
 def test_insufficient_space_fails_before_producing_an_incomplete_snapshot(tmp_path):
     source = tmp_path / "db_storage"
     _database_tree(source)

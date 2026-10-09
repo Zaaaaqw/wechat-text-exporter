@@ -10,6 +10,8 @@ from typing import Callable, Dict, Optional, Tuple
 from .access_model import (
     ACCESS_ADAPTER_VERSION,
     ACCESS_ADAPTER_VERSION_411365,
+    ACCESS_ADAPTER_VERSION_411159,
+    ACCESS_ADAPTER_VERSION_411156,
     AccessDiagnostic,
     AccessMaterial,
     AccessMaterialProvider,
@@ -38,7 +40,9 @@ from .privacy import SecretBytes
 
 
 SUPPORTED_ACCESS_VERSION = "4.1.13.63"
-SUPPORTED_ACCESS_VERSIONS = frozenset((SUPPORTED_ACCESS_VERSION, "4.1.13.65"))
+SUPPORTED_ACCESS_VERSIONS = frozenset((
+    SUPPORTED_ACCESS_VERSION, "4.1.13.65", "4.1.15.6", "4.1.15.9",
+))
 PROCESS_TERMINATE = 0x0001
 PROCESS_VM_OPERATION = 0x0008
 PROCESS_VM_READ = 0x0010
@@ -71,21 +75,39 @@ def provider_for(
     region_source: Optional[ReadableRegionSource] = None,
     page_verifier: Optional[PageVerifier] = None,
 ) -> AccessMaterialProvider:
-    """Select a version-specific, explicitly verified WCDB layout profile."""
+    """Select an exact-version collector; first-page authentication is mandatory.
+
+    Recognition here permits validation probes, not production acceptance.
+    ExportJob's separate evidence gate controls production use.
+    """
     if version not in SUPPORTED_ACCESS_VERSIONS:
         raise UnsupportedVersionError(version)
     if region_source is None:
         from .access_windows import WindowsReadableRegionSource
 
         region_source = WindowsReadableRegionSource()
-    provider_class = (
-        Wechat411363AccessProvider
-        if version == SUPPORTED_ACCESS_VERSION
-        else Wechat411365AccessProvider
-    )
+    provider_class = {
+        "4.1.13.63": Wechat411363AccessProvider,
+        "4.1.13.65": Wechat411365AccessProvider,
+        "4.1.15.6": Wechat411156AccessProvider,
+        "4.1.15.9": Wechat411159AccessProvider,
+    }[version]
+    if page_verifier is None:
+        from .sqlcipher import (
+            Wechat411363Adapter, Wechat411365Adapter, Wechat411156Adapter,
+            Wechat411159Adapter,
+            verify_first_page,
+        )
+        parameters = {
+            "4.1.13.63": Wechat411363Adapter.parameters,
+            "4.1.13.65": Wechat411365Adapter.parameters,
+            "4.1.15.6": Wechat411156Adapter.parameters,
+            "4.1.15.9": Wechat411159Adapter.parameters,
+        }[version]
+        page_verifier = lambda page, secret: verify_first_page(page, secret, parameters)
     return provider_class(
         region_source,
-        page_verifier or _sqlcipher_first_page_verifier,
+        page_verifier,
     )
 
 
@@ -224,6 +246,11 @@ class Wechat411363AccessProvider:
                         try:
                             payload = process.read(region.address + offset, requested)
                         except Win32ProcessError as error:
+                            if error.operation == "ReadProcessMemory":
+                                diagnostics.append(
+                                    AccessDiagnostic("REGION_READ_FAILED")
+                                )
+                                break
                             _clear_secrets(accepted)
                             return _win32_failure(error)
                         except ProcessLookupError:
@@ -413,6 +440,8 @@ class Wechat411363AccessProvider:
                     try:
                         payload = process.read(region.address + offset, requested)
                     except Win32ProcessError as error:
+                        if error.operation == "ReadProcessMemory":
+                            break
                         return consumed, _win32_failure(error)
                     except ProcessLookupError:
                         return consumed, _process_disappeared()
@@ -551,6 +580,30 @@ class Wechat411365AccessProvider(Wechat411363AccessProvider):
 
     version = "4.1.13.65"
     adapter_version = ACCESS_ADAPTER_VERSION_411365
+
+    def collect(self, discovery: DiscoveryResult, cancel: Event) -> AccessMaterial:
+        material = super().collect(discovery, cancel)
+        material.adapter_version = self.adapter_version
+        return material
+
+
+class Wechat411159AccessProvider(Wechat411363AccessProvider):
+    """Independent .15.9 candidate using bounded, read-only WCDB inspection."""
+
+    version = "4.1.15.9"
+    adapter_version = ACCESS_ADAPTER_VERSION_411159
+
+    def collect(self, discovery: DiscoveryResult, cancel: Event) -> AccessMaterial:
+        material = super().collect(discovery, cancel)
+        material.adapter_version = self.adapter_version
+        return material
+
+
+class Wechat411156AccessProvider(Wechat411363AccessProvider):
+    """Independent .15.6 candidate using bounded, read-only WCDB inspection."""
+
+    version = "4.1.15.6"
+    adapter_version = ACCESS_ADAPTER_VERSION_411156
 
     def collect(self, discovery: DiscoveryResult, cancel: Event) -> AccessMaterial:
         material = super().collect(discovery, cancel)

@@ -20,6 +20,7 @@ from wtx.sqlcipher import (
     CipherParameters,
     DecodeError,
     Wechat411363Adapter,
+    Wechat411156Adapter,
     decode_database,
     verify_first_page,
     _WAL_CHECKSUM_ORDERS,
@@ -601,6 +602,60 @@ def test_wal_and_main_snapshot_sources_remain_unchanged(tmp_path: Path) -> None:
     assert {
         path: hashlib.sha256(path.read_bytes()).digest() for path in hashes
     } == hashes
+
+
+def test_trailing_preallocated_page_outside_declared_database_is_ignored(
+    tmp_path: Path,
+) -> None:
+    source, keys = create_encrypted_fixture(tmp_path)
+    source.write_bytes(
+        source.read_bytes() + bytes(Wechat411363Adapter.parameters.page_size)
+    )
+    target = tmp_path / "decoded.db"
+
+    decode_database(
+        source,
+        target,
+        keys[source.name],
+        Wechat411363Adapter.parameters,
+        Event(),
+    )
+
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert connection.execute("SELECT count(*) FROM messages").fetchone() == (2,)
+
+
+def test_411156_accepts_nonfirst_stale_hmac_only_after_sqlite_integrity(
+    tmp_path: Path,
+) -> None:
+    source, keys = create_encrypted_fixture(tmp_path)
+    payload = bytearray(source.read_bytes())
+    page_size = Wechat411156Adapter.parameters.page_size
+    assert len(payload) >= page_size * 2
+    payload[page_size * 2 - 1] ^= 0x01
+    source.write_bytes(payload)
+
+    with pytest.raises(DecodeError) as strict:
+        decode_database(
+            source,
+            tmp_path / "strict.db",
+            keys[source.name],
+            Wechat411363Adapter.parameters,
+            Event(),
+        )
+    assert strict.value.code == "AUTHENTICATION_FAILED"
+
+    target = tmp_path / "decoded-411156.db"
+    decode_database(
+        source,
+        target,
+        keys[source.name],
+        Wechat411156Adapter.parameters,
+        Event(),
+    )
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 def test_crypto_value_error_is_normalized_and_cleans_temp(

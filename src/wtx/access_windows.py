@@ -115,6 +115,22 @@ class WindowsReadableRegionSource:
         self._kernel32 = kernel32
         self._process_enumerator = process_enumerator
         self._working_set_reader = working_set_reader
+        self._telemetry = {
+            "candidate_processes": 0,
+            "open_attempts": 0,
+            "opened_processes": 0,
+            "open_failures": 0,
+            "readable_regions": 0,
+            "virtual_query_failures": 0,
+            "read_attempts": 0,
+            "read_successes": 0,
+            "read_failures": 0,
+        }
+
+    def telemetry(self):
+        """Return aggregate counters only; never addresses, paths or material."""
+
+        return dict(self._telemetry)
 
     def candidate_pids(self, discovery):
         """Return every peer process for the exact discovered executable."""
@@ -143,7 +159,9 @@ class WindowsReadableRegionSource:
                 size = 0
             return (-size, pid)
 
-        return tuple(sorted(set(peers), key=ranking))
+        ordered = tuple(sorted(set(peers), key=ranking))
+        self._telemetry["candidate_processes"] = len(ordered)
+        return ordered
 
     def _working_set(self, pid):
         query = getattr(self._kernel32, "K32GetProcessMemoryInfo", None)
@@ -170,16 +188,20 @@ class WindowsReadableRegionSource:
     def open_process(self, pid: int, access_mask: int):
         if access_mask != ALLOWED_PROCESS_ACCESS:
             raise ValueError("only read/query process access is permitted")
+        self._telemetry["open_attempts"] += 1
         handle = self._kernel32.OpenProcess(access_mask, False, int(pid))
         if not _valid_handle(handle):
+            self._telemetry["open_failures"] += 1
             raise Win32ProcessError("OpenProcess", self._kernel32.GetLastError())
-        return WindowsReadableProcess(self._kernel32, handle)
+        self._telemetry["opened_processes"] += 1
+        return WindowsReadableProcess(self._kernel32, handle, self._telemetry)
 
 
 class WindowsReadableProcess:
-    def __init__(self, kernel32, handle) -> None:
+    def __init__(self, kernel32, handle, telemetry=None) -> None:
         self._kernel32 = kernel32
         self._handle = handle
+        self._telemetry = telemetry
 
     def readable_regions(self):
         address = 0
@@ -197,6 +219,8 @@ class WindowsReadableProcess:
                 error_code = int(self._kernel32.GetLastError())
                 if error_code == ERROR_INVALID_PARAMETER and queried_any_region:
                     break
+                if self._telemetry is not None:
+                    self._telemetry["virtual_query_failures"] += 1
                 raise Win32ProcessError("VirtualQueryEx", error_code)
             queried_any_region = True
             base = int(information.BaseAddress or address)
@@ -209,6 +233,8 @@ class WindowsReadableProcess:
                 and not protection & PAGE_GUARD
                 and (protection & 0xFF) in _READABLE_PROTECTIONS
             ):
+                if self._telemetry is not None:
+                    self._telemetry["readable_regions"] += 1
                 yield ReadableRegion(base, size)
             next_address = base + size
             if next_address <= address:
@@ -218,6 +244,8 @@ class WindowsReadableProcess:
     def read(self, address: int, size: int) -> bytes:
         if size <= 0:
             return b""
+        if self._telemetry is not None:
+            self._telemetry["read_attempts"] += 1
         buffer = ctypes.create_string_buffer(size)
         count = ctypes.c_size_t()
         succeeded = self._kernel32.ReadProcessMemory(
@@ -228,10 +256,14 @@ class WindowsReadableProcess:
             ctypes.byref(count),
         )
         if not succeeded and count.value == 0:
+            if self._telemetry is not None:
+                self._telemetry["read_failures"] += 1
             raise Win32ProcessError(
                 "ReadProcessMemory",
                 self._kernel32.GetLastError(),
             )
+        if self._telemetry is not None:
+            self._telemetry["read_successes"] += 1
         return buffer.raw[: count.value]
 
     def is_alive(self) -> bool:

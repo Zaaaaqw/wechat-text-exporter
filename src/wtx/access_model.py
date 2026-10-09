@@ -11,6 +11,8 @@ from .privacy import SecretBytes
 
 ACCESS_ADAPTER_VERSION = "wechat-4.1.13.63-v1"
 ACCESS_ADAPTER_VERSION_411365 = "wechat-4.1.13.65-v3"
+ACCESS_ADAPTER_VERSION_411159 = "wechat-4.1.15.9-v1"
+ACCESS_ADAPTER_VERSION_411156 = "wechat-4.1.15.6-v1"
 
 
 class AccessOutcome(str, Enum):

@@ -310,6 +310,34 @@ class Wechat411365Adapter(Wechat411363Adapter):
         )
 
 
+@dataclass(frozen=True)
+class Wechat411159Adapter(Wechat411363Adapter):
+    """Independent .15.9 candidate; never inherits .65 acceptance flags."""
+
+    version: str = field(default="4.1.15.9", init=False)
+    message_semantics_verified: bool = False
+
+    @classmethod
+    def candidate_profile(cls) -> "Wechat411159Adapter":
+        # Reuse column vocabulary as a hypothesis only. Live shape, sender,
+        # timestamp and full-delivery checks must separately confirm it.
+        tables = Wechat411365Adapter.observed_metadata_profile().tables
+        return cls(tables=tables)
+
+
+@dataclass(frozen=True)
+class Wechat411156Adapter(Wechat411363Adapter):
+    """Independent .15.6 candidate; verification flags begin false."""
+
+    version: str = field(default="4.1.15.6", init=False)
+    message_semantics_verified: bool = False
+
+    @classmethod
+    def candidate_profile(cls) -> "Wechat411156Adapter":
+        tables = Wechat411365Adapter.observed_metadata_profile().tables
+        return cls(tables=tables)
+
+
 def _database_uri(path: Path) -> str:
     # pathlib performs the required URI escaping without a network namespace.
     return f"{path.expanduser().resolve(strict=True).as_uri()}?mode=ro&immutable=1"

@@ -106,6 +106,8 @@ class SnapshotService:
         discovery: DiscoveryResult,
         destination: Path,
         cancel: Event,
+        *,
+        allow_wechat_running: bool = False,
     ) -> SnapshotResult:
         source_root = Path(discovery.db_storage).resolve()
         destination_root = Path(destination).resolve()
@@ -114,7 +116,8 @@ class SnapshotService:
         reused = self._load_valid_snapshot(destination_root, source_root, cancel)
         if reused is not None:
             return reused
-        self._ensure_wechat_exited()
+        if not allow_wechat_running:
+            self._ensure_wechat_exited()
         sources = self.enumerate_files(source_root)
         if not sources:
             raise SnapshotError("NO_DATABASES", str(source_root))
@@ -154,7 +157,8 @@ class SnapshotService:
                 }
             )
         self._check_cancelled(cancel)
-        self._ensure_wechat_exited()
+        if not allow_wechat_running:
+            self._ensure_wechat_exited()
         self._verify_sources_unchanged(source_root, sources, hashes, cancel)
         complete = {
             "state": "complete",
@@ -164,6 +168,22 @@ class SnapshotService:
         self._write_state(marker, complete)
         os.replace(str(marker), str(manifest_path))
         return SnapshotResult(destination_root, tuple(copied), hashes)
+
+    @staticmethod
+    def verify_snapshot_files(result: SnapshotResult) -> bool:
+        """Verify a sealed snapshot without consulting its live source tree."""
+
+        root = Path(result.root).resolve()
+        try:
+            observed = {}
+            for relative, expected in result.source_hashes.items():
+                target = _safe_snapshot_path(root, relative)
+                if not target.is_file():
+                    return False
+                observed[relative] = _sha256_file(target)
+            return observed == dict(result.source_hashes)
+        except (OSError, RuntimeError, SnapshotError, ValueError):
+            return False
 
     @staticmethod
     def verify_source_unchanged(result: SnapshotResult, source: Path) -> bool:
@@ -217,6 +237,12 @@ class SnapshotService:
         return source_digest
 
     def _ensure_wechat_exited(self) -> None:
+        if self.wechat_running():
+            raise SnapshotError("WECHAT_RUNNING")
+
+    def wechat_running(self) -> bool:
+        """Use the same complete process-name gate as snapshot creation."""
+
         try:
             running = {
                 Path(str(name)).name.casefold() for name in self._process_names()
@@ -225,8 +251,7 @@ class SnapshotService:
             raise
         except Exception as error:
             raise SnapshotError("PROCESS_CHECK_FAILED", str(error)) from error
-        if running & _TARGET_PROCESS_NAMES:
-            raise SnapshotError("WECHAT_RUNNING")
+        return bool(running & _TARGET_PROCESS_NAMES)
 
     def _verify_sources_unchanged(
         self,
